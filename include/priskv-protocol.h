@@ -40,9 +40,17 @@ extern "C"
  * data buffer.
  */
 typedef struct priskv_keyed_sgl {
-    uint64_t addr;
     uint32_t length;
-    uint32_t key;
+    union {
+        struct {
+            uint64_t addr;
+            uint32_t key;
+        };  // rdma
+        struct {
+            uint64_t offset;
+            uint8_t packed_rkey[0];
+        };  // ucx
+    };
 } priskv_keyed_sgl;
 
 /*
@@ -132,6 +140,62 @@ typedef struct priskv_response {
     uint8_t reserved[10];
 } priskv_response;
 
+/*
+ * currently version 0x02 is supported only.
+ */
+#define PRISKV_CM_VERSION 0x02
+
+/*
+ * CM capability
+ *
+ * @version: must be PRISKV_CM_VERSION
+ * @max_sgl: max SGLs supported by server/client.
+ * @max_key_length: max key length in bytes supported by server/client.
+ * @max_inflight_command: max inflight command(aka command depth) supported by
+ * server/client.
+ * @capacity: max capacity in bytes supported by server.
+ *
+ * @max_sgl, @max_key_length, @max_inflight_command of client must be less than
+ * or equal to the limitations from the server side, otherwise the connection
+ * will be disconnected. Or specify 0 to use the maximum value from server.
+ */
+typedef struct priskv_cm_cap {
+    uint16_t version;
+    uint16_t max_sgl;
+    uint16_t max_key_length;
+    uint16_t max_inflight_command;
+    uint64_t capacity;
+    uint8_t reserved[16];
+} priskv_cm_cap;
+
+/*
+ * CM status
+ */
+typedef enum priskv_cm_status {
+    PRISKV_CM_REJ_STATUS_INVALID_CM_REP = 0x01,
+    PRISKV_CM_REJ_STATUS_INVALID_VERSION = 0x02,
+    PRISKV_CM_REJ_STATUS_INVALID_SGL = 0x03,
+    PRISKV_CM_REJ_STATUS_INVALID_KEY_LENGTH = 0x04,
+    PRISKV_CM_REJ_STATUS_INVALID_INFLIGHT_COMMAND = 0x05,
+    PRISKV_CM_REJ_STATUS_ACL_REFUSE = 0x06,
+
+    PRISKV_CM_REJ_STATUS_SERVER_ERROR = 0x10
+} priskv_cm_status;
+
+/*
+ * connect reject
+ */
+typedef struct priskv_cm_rej {
+    uint16_t version;
+    uint16_t status; /* priskv_cm_status */
+    uint8_t reserved[4];
+    uint64_t value; /* indicate the supported value */
+} priskv_cm_rej;
+
+typedef enum priskv_proto_tag {
+    PRISKV_PROTO_TAG_CAP = 0x01,
+    PRISKV_PROTO_TAG_CTRL = 0x02,
+} priskv_proto_tag;
 
 /*
  *assuming max timeout means no timeout
