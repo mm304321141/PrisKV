@@ -1,3 +1,17 @@
+// Copyright (c) 2025 ByteDance Ltd. and/or its affiliates
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <stdlib.h>
 #include <string.h>
 #include <ucp/api/ucp.h>
@@ -100,7 +114,7 @@ static void priskv_tiering_finish(priskv_tiering_req *treq, priskv_resp_status s
 
     priskv_tiering_req_repost_recv(treq);
 
-    priskv_transport_send_response(treq->transport, treq->conn, treq->request_id, status, length);
+    priskv_transport_send_response(treq->conn, treq->request_id, status, length);
 
     priskv_tiering_req_free(treq);
 }
@@ -130,8 +144,9 @@ static void priskv_tiering_get_backend_cb(priskv_backend_status backend_status, 
         treq->valuelen = valuelen;
 
         priskv_get_key(treq->kv, treq->key, treq->keylen, &val, &cached_length, &keynode);
-        priskv_transport_rw_req(treq->transport, treq->conn, treq->req, treq->value, treq->valuelen,
-                                0, priskv_tiering_get_complete_cb, treq);
+        priskv_transport_rw_req(treq->conn, treq->req, &treq->conn->value_memh, treq->value,
+                                treq->valuelen, 0, priskv_tiering_get_complete_cb, treq, 0,
+                                NULL);
         return;
     }
     case PRISKV_BACKEND_STATUS_VALUE_TOO_BIG:
@@ -173,8 +188,8 @@ void priskv_tiering_get(priskv_tiering_req *treq)
             priskv_tiering_finish(treq, PRISKV_RESP_STATUS_VALUE_TOO_BIG, treq->valuelen);
             return;
         }
-        priskv_transport_rw_req(treq->transport, treq->conn, treq->req, treq->value, treq->valuelen,
-                                0, priskv_tiering_get_complete_cb, treq);
+        priskv_transport_rw_req(treq->conn, treq->req, &treq->conn->value_memh, treq->value,
+                                treq->valuelen, 0, priskv_tiering_get_complete_cb, treq, 0, NULL);
         priskv_key_serialize_exit(treq);
         treq->execute = false;
         return;
@@ -292,8 +307,9 @@ void priskv_tiering_set(priskv_tiering_req *treq)
         priskv_tiering_finish(treq, status, 0);
         return;
     }
-    priskv_transport_rw_req(treq->transport, treq->conn, treq->req, treq->value,
-                            treq->remote_valuelen, 1, priskv_tiering_set_complete_cb, treq);
+    priskv_transport_rw_req(treq->conn, treq->req, &treq->conn->value_memh, treq->value,
+                            treq->remote_valuelen, 1, priskv_tiering_set_complete_cb, treq, 0,
+                            NULL);
 }
 
 static void priskv_tiering_del_backend_cb(priskv_backend_status status, uint32_t valuelen,

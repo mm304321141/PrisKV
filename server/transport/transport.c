@@ -1,105 +1,156 @@
+// Copyright (c) 2025 ByteDance Ltd. and/or its affiliates
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "transport.h"
+#include <strings.h>
 
+#include "../kv.h"
+#include "priskv-event.h"
+#include "priskv-log.h"
 #include "priskv-threads.h"
+#include "priskv-protocol-helper.h"
 
-priskv_threadpool *g_threadpool;
+priskv_transport_driver *g_transport_driver = NULL;
+priskv_threadpool *g_threadpool = NULL;
+priskv_transport_server g_transport_server = {
+    .nlisteners = 0,
+    .epollfd = -1,
+    .context = NULL,
+};
+
+extern priskv_transport_driver priskv_transport_driver_ucx;
+extern priskv_transport_driver priskv_transport_driver_rdma;
 
 uint32_t g_slow_query_threshold_latency_us = SLOW_QUERY_THRESHOLD_LATENCY_US;
 
-priskv_transport_driver *priskv_transport_init(priskv_transport_backend backend)
+// forward declaration
+void priskv_tiering_get(priskv_tiering_req *treq);
+void priskv_tiering_test(priskv_tiering_req *treq);
+void priskv_tiering_set(priskv_tiering_req *treq);
+void priskv_tiering_del(priskv_tiering_req *treq);
+
+static void __attribute__((constructor)) priskv_server_transport_init(void)
 {
+    const char *transport_env = getenv("PRISKV_TRANSPORT");
+    priskv_transport_backend backend = PRISKV_TRANSPORT_BACKEND_UCX;
+    if (transport_env) {
+        if (strcasecmp(transport_env, "UCX") == 0) {
+            backend = PRISKV_TRANSPORT_BACKEND_UCX;
+        } else if (strcasecmp(transport_env, "RDMA") == 0) {
+            backend = PRISKV_TRANSPORT_BACKEND_RDMA;
+        } else {
+            priskv_log_error("Unknown transport backend: %s\n", transport_env);
+        }
+    }
+
     priskv_transport_driver *driver = NULL;
     switch (backend) {
     case PRISKV_TRANSPORT_BACKEND_UCX:
         driver = &priskv_transport_driver_ucx;
+        priskv_log_notice("Using UCX transport backend\n");
         break;
     case PRISKV_TRANSPORT_BACKEND_RDMA:
         driver = &priskv_transport_driver_rdma;
+        priskv_log_notice("Using RDMA transport backend\n");
         break;
     default:
-        priskv_log_error("Unknown transport backend: %d", backend);
+        priskv_log_error("Unknown transport backend: %d\n", backend);
         break;
     }
 
     if (driver && driver->init) {
         if (driver->init() != 0) {
-            priskv_log_error("Failed to initialize transport driver: %s", driver->name);
+            priskv_log_error("Failed to initialize transport driver: %s\n", driver->name);
             driver = NULL;
         }
     }
 
-    return driver;
+    if (driver) {
+        g_transport_driver = driver;
+        return 0;
+    }
+
+    return -1;
 }
 
-int priskv_transport_listen(priskv_transport_driver *driver, char **addr, int naddr, int port,
-                            void *kv, priskv_transport_conn_cap *cap)
+int priskv_transport_listen(char **addr, int naddr, int port, void *kv,
+                            priskv_transport_conn_cap *cap)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return -1;
     }
-    return driver->listen(driver, addr, naddr, port, kv, cap);
+    return g_transport_driver->listen(addr, naddr, port, kv, cap);
 }
 
-int priskv_transport_get_fd(priskv_transport_driver *driver)
+int priskv_transport_get_fd(void)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return -1;
     }
-    return driver->get_fd(driver);
+    return g_transport_driver->get_fd();
 }
 
-void *priskv_transport_get_kv(priskv_transport_driver *driver)
+void *priskv_transport_get_kv(void)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return NULL;
     }
-    return driver->get_kv(driver);
+    return g_transport_driver->get_kv();
 }
 
-priskv_transport_listener *priskv_transport_get_listeners(priskv_transport_driver *driver,
-                                                          int *nlisteners)
+priskv_transport_listener *priskv_transport_get_listeners(int *nlisteners)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return NULL;
     }
-    return driver->get_listeners(driver, nlisteners);
+    return g_transport_driver->get_listeners(nlisteners);
 }
 
-void priskv_transport_free_listeners(priskv_transport_driver *driver,
-                                     priskv_transport_listener *listeners, int nlisteners)
+void priskv_transport_free_listeners(priskv_transport_listener *listeners, int nlisteners)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return;
     }
-    driver->free_listeners(driver, listeners, nlisteners);
+    g_transport_driver->free_listeners(listeners, nlisteners);
 }
 
-int priskv_transport_send_response(priskv_transport_driver *driver, priskv_transport_conn *conn,
-                                   uint64_t request_id, priskv_resp_status status, uint32_t length)
+int priskv_transport_send_response(priskv_transport_conn *conn, uint64_t request_id,
+                                   priskv_resp_status status, uint32_t length)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return -1;
     }
-    return driver->send_response(driver, conn, request_id, status, length);
+    return g_transport_driver->send_response(conn, request_id, status, length);
 }
 
-int priskv_transport_rw_req(priskv_transport_driver *driver, priskv_transport_conn *conn,
-                            priskv_request *req, struct ibv_mr *mr, uint8_t *val, uint32_t valuelen,
-                            bool set, void (*cb)(void *), void *cbarg, bool defer_resp,
+int priskv_transport_rw_req(priskv_transport_conn *conn, priskv_request *req,
+                            priskv_transport_memh *memh, uint8_t *val, uint32_t valuelen, bool set,
+                            void (*cb)(void *), void *cbarg, bool defer_resp,
                             priskv_transport_rw_work **work_out)
 {
-    if (!driver) {
-        priskv_log_error("Transport driver is NULL");
+    if (!g_transport_driver) {
+        priskv_log_error("Transport driver is NULL\n");
         return -1;
     }
-    return driver->rw_req(driver, conn, req, mr, val, valuelen, set, cb, cbarg, defer_resp,
-                          work_out);
+    return g_transport_driver->rw_req(conn, req, memh, val, valuelen, set, cb, cbarg, defer_resp,
+                                      work_out);
 }
 
 void priskv_check_and_log_slow_query(priskv_transport_rw_work *work)
@@ -107,17 +158,16 @@ void priskv_check_and_log_slow_query(priskv_transport_rw_work *work)
     struct timeval server_resp_send_time;
     priskv_request *req = (priskv_request *)work->req;
     uint16_t command = be16toh(req->command);
-    uint16_t nsgl = be16toh(req->nsgl);
-    uint8_t *key = priskv_request_key(req, nsgl);
+    uint8_t *key = g_transport_driver->request_key(req);
     uint16_t keylen = be16toh(req->key_length);
-    char key_short[128] = {0};
-    priskv_string_shorten((const char *)key, keylen, key_short, sizeof(key_short));
 
     gettimeofday(&server_resp_send_time, NULL);
     req->runtime.server_resp_send_time = server_resp_send_time;
     if (priskv_time_elapsed_us(&req->runtime.client_metadata_send_time,
                                &req->runtime.server_resp_send_time) >
         g_slow_query_threshold_latency_us) {
+        char key_short[128] = {0};
+        priskv_string_shorten((const char *)key, keylen, key_short, sizeof(key_short));
         priskv_log_notice(
             "Slow Query Encountered . "
             "Slow Query threshold latency is %ld us |"
@@ -163,15 +213,14 @@ void priskv_check_and_log_slow_query(priskv_transport_rw_work *work)
     }
 }
 
-int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transport_conn *conn,
-                                 priskv_request *req, uint32_t len)
+int priskv_transport_handle_recv(priskv_transport_conn *conn, priskv_request *req, uint32_t len)
 {
     uint16_t command = be16toh(req->command);
     uint16_t nsgl = be16toh(req->nsgl);
     uint64_t timeout = be64toh(req->timeout);
     uint8_t *key;
     uint16_t keylen;
-    uint16_t keyoff = priskv_request_key_off(nsgl);
+    uint16_t keyoff = g_transport_driver->request_key_off(req);
     uint8_t *val;
     uint32_t valuelen = 0, nkeys = 0;
     uint32_t remote_valuelen;
@@ -181,6 +230,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
     int ret = 0;
     bool tiering_inflight = false;
     priskv_transport_mem *rmem = &conn->rmem[PRISKV_TRANSPORT_MEM_KEYS];
+    priskv_transport_driver *driver = g_transport_driver;
 
     if (len < keyoff) {
         priskv_log_warn("Transport: <%s - %s> invalid command. recv %d, less than %d, nsgl 0x%x\n",
@@ -201,7 +251,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
     if (keylen > conn->conn_cap.max_key_length) {
         priskv_log_warn("Transport: <%s - %s> invalid key. key(%d) exceeds max_key_length(%d)\n",
                         conn->local_addr, conn->peer_addr, keylen, conn->conn_cap.max_key_length);
-        driver->send_response(req->request_id, PRISKV_RESP_STATUS_KEY_TOO_BIG, 0);
+        driver->send_response(conn, req->request_id, PRISKV_RESP_STATUS_KEY_TOO_BIG, 0);
         return -EPROTO;
     }
 
@@ -212,7 +262,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
         return -EPROTO;
     }
 
-    key = priskv_request_key(req, nsgl);
+    key = driver->request_key(req);
 
     if (priskv_get_log_level() >= priskv_log_debug) {
         char key_short[128] = {0};
@@ -244,7 +294,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
                 break;
             }
 
-            ret = driver->rw_req(conn, req, conn->value_mr, val, valuelen, false,
+            ret = driver->rw_req(conn, req, &conn->value_memh, val, valuelen, false,
                                  priskv_get_key_end, keynode, false, NULL);
 
             gettimeofday(&server_data_send_time, NULL);
@@ -261,7 +311,6 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
                 break;
             }
 
-            treq->transport = driver;
             tiering_inflight = true;
             priskv_tiering_get(treq);
         }
@@ -288,7 +337,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
             gettimeofday(&server_rw_kv_time, NULL);
             req->runtime.server_rw_kv_time = server_rw_kv_time;
 
-            ret = driver->rw_req(conn, req, conn->value_mr, val, remote_valuelen, true,
+            ret = driver->rw_req(conn, req, &conn->value_memh, val, remote_valuelen, true,
                                  priskv_set_key_end, keynode, false, NULL);
 
             gettimeofday(&server_data_send_time, NULL);
@@ -305,7 +354,6 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
                 break;
             }
 
-            treq->transport = driver;
             tiering_inflight = true;
             priskv_tiering_set(treq);
         }
@@ -328,7 +376,6 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
             break;
         }
 
-        treq->transport = driver;
         tiering_inflight = true;
         priskv_tiering_test(treq);
         break;
@@ -349,7 +396,6 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
             break;
         }
 
-        treq->transport = driver;
         tiering_inflight = true;
         priskv_tiering_del(treq);
         break;
@@ -361,7 +407,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
         break;
 
     case PRISKV_COMMAND_KEYS:
-        if (rmem->mr) {
+        if (rmem->memh.handle) {
             /* a single KEYS command is allowed inflight with a connection */
             driver->send_response(conn, req->request_id, PRISKV_RESP_STATUS_NO_MEM, 0);
             ret = 0;
@@ -382,7 +428,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
             break;
         }
 
-        ret = driver->rw_req(conn, req, rmem->mr, rmem->buf, valuelen, false, NULL, NULL, false,
+        ret = driver->rw_req(conn, req, &rmem->memh, rmem->buf, valuelen, false, NULL, NULL, false,
                              NULL);
         if (ret) {
             driver->mem_free(conn, rmem);
@@ -406,8 +452,8 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
         break;
 
     default:
-        priskv_log_warn("Transport: <%s - %s> unknown command %d\n", local_addr, peer_addr,
-                        command);
+        priskv_log_warn("Transport: <%s - %s> unknown command %d\n", conn->local_addr,
+                        conn->peer_addr, command);
         ret = driver->send_response(conn, req->request_id, PRISKV_RESP_STATUS_NO_SUCH_COMMAND, 0);
     }
 
@@ -422,8 +468,7 @@ int priskv_transport_handle_recv(priskv_transport_driver *driver, priskv_transpo
     return ret;
 }
 
-static int priskv_transport_complete_rw_work(priskv_transport_driver *driver,
-                                             priskv_transport_rw_work *work,
+static int priskv_transport_complete_rw_work(priskv_transport_rw_work *work,
                                              priskv_resp_status status, uint32_t length)
 {
     if (!work) {
@@ -432,14 +477,14 @@ static int priskv_transport_complete_rw_work(priskv_transport_driver *driver,
 
     priskv_transport_conn *conn = work->conn;
 
-    int ret = driver->send_response(conn, work->request_id, status, length);
+    int ret = g_transport_driver->send_response(conn, work->request_id, status, length);
 
-    if (work->mr != conn->value_mr) {
+    if (work->memh.handle != conn->value_memh.handle) {
         priskv_transport_mem *rmem = &conn->rmem[PRISKV_TRANSPORT_MEM_KEYS];
-        assert(work->mr == rmem->mr);
+        assert(work->memh.handle == rmem->memh.handle);
 
-        driver->mem_free(conn, rmem);
-        priskv_log_debug("Transport: KEYS done");
+        g_transport_driver->mem_free(conn, rmem);
+        priskv_log_debug("Transport: KEYS done\n");
     }
 
     priskv_check_and_log_slow_query(work);
@@ -448,8 +493,7 @@ static int priskv_transport_complete_rw_work(priskv_transport_driver *driver,
     return ret;
 }
 
-int priskv_transport_handle_rw(priskv_transport_driver *driver, priskv_transport_conn *conn,
-                               priskv_transport_rw_work *work)
+int priskv_transport_handle_rw(priskv_transport_conn *conn, priskv_transport_rw_work *work)
 {
     work->completed++;
     assert(work->completed <= work->nsgl);
@@ -466,7 +510,7 @@ int priskv_transport_handle_rw(priskv_transport_driver *driver, priskv_transport
         return 0;
     }
 
-    return priskv_transport_complete_rw_work(driver, work, PRISKV_RESP_STATUS_OK, work->valuelen);
+    return priskv_transport_complete_rw_work(work, PRISKV_RESP_STATUS_OK, work->valuelen);
 }
 
 void priskv_transport_mark_client_closed(priskv_transport_conn *client)
@@ -480,12 +524,11 @@ void priskv_transport_mark_client_closed(priskv_transport_conn *client)
     client->c.closing = true;
     pthread_spin_unlock(&client->lock);
 
-    priskv_log_notice("Transport: <%s - %s> close client\n", client->local_addr, client->peer_addr);
-    free(client);
+    priskv_log_notice("Transport: <%s - %s> async close client\n", client->local_addr,
+                      client->peer_addr);
 }
 
-void priskv_transport_close_disconnected(priskv_transport_driver *driver,
-                                         priskv_transport_conn *listener)
+void priskv_transport_close_disconnected(priskv_transport_conn *listener)
 {
     priskv_transport_conn *client, *tmp;
 
@@ -499,21 +542,21 @@ void priskv_transport_close_disconnected(priskv_transport_driver *driver,
             continue;
         }
 
-        driver->close_client(client);
+        g_transport_driver->close_client(client);
 
         pthread_spin_lock(&listener->lock);
     }
     pthread_spin_unlock(&listener->lock);
 }
 
-void priskv_transport_process(priskv_transport_driver *driver)
+void priskv_transport_process(void)
 {
     priskv_transport_conn *listener;
 #define PRISKV_EPOLL_MAX_CM_EVENT 32
     struct epoll_event events[PRISKV_EPOLL_MAX_CM_EVENT];
     int nevents;
 
-    nevents = epoll_wait(g_ucx_server.epollfd, events, PRISKV_EPOLL_MAX_CM_EVENT, 1000);
+    nevents = epoll_wait(g_transport_server.epollfd, events, PRISKV_EPOLL_MAX_CM_EVENT, 1000);
     if (!nevents) {
         goto close_disconnected;
     }
@@ -529,8 +572,8 @@ void priskv_transport_process(priskv_transport_driver *driver)
     }
 
 close_disconnected:
-    for (int i = 0; i < g_ucx_server.nlisteners; i++) {
-        listener = &g_ucx_server.listeners[i];
-        priskv_transport_close_disconnected(driver, listener);
+    for (int i = 0; i < g_transport_server.nlisteners; i++) {
+        listener = &g_transport_server.listeners[i];
+        priskv_transport_close_disconnected(listener);
     }
 }

@@ -33,7 +33,7 @@ VALKEY_LDFLAGS = -I$(VALKEY_INCLUDE_PATH)
 PRISKV_TARGETS_ALL = priskv-client priskv-benchmark priskv-example priskv-test_runtime
 PRISKV_TARGETS = priskv-client priskv-benchmark
 PRISKV_TARGETS_SRCS = $(patsubst priskv-%, %.c, $(PRISKV_TARGETS_ALL))
-SRCS = $(filter-out $(PRISKV_TARGETS_SRCS) $(VALKEY_BENCHMARK_SRC), $(wildcard *.c))
+SRCS = $(filter-out $(PRISKV_TARGETS_SRCS) $(VALKEY_BENCHMARK_SRC), $(wildcard *.c transport/*.c))
 OBJS := $(SRCS:%.c=%.o)
 DEPS := $(OBJS:%.o=%.d)
 
@@ -132,3 +132,4 @@ clean:
 
 format:
 	$(FMT) -i *.c *.h
+	$(FMT) -i transport/*.c transport/*.h

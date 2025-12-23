@@ -55,7 +55,6 @@ static uint32_t thread_flags;
 static uint32_t expire_routine_interval = PRISKV_KV_DEFAULT_EXPIRE_ROUTINE_INTERVAL;
 static const char *memfile;
 static priskv_log_level log_level = priskv_log_notice;
-static priskv_transport_backend transport_backend = PRISKV_TRANSPORT_BACKEND_UCX;
 static const char *g_log_file = NULL;
 static priskv_logger *g_logger = NULL;
 static priskv_transport_conn_cap conn_cap = {.max_sgl = PRISKV_TRANSPORT_DEFAULT_SGL,
@@ -116,7 +115,6 @@ static void priskv_showhelp(void)
            SLOW_QUERY_THRESHOLD_LATENCY_US, UINT32_MAX / 2);
     printf("  --backend ADDRESS\n\tbackend storage address (e.g., "
            "localfs:/data/priskv&size=100GB;s3:bucket1)\n");
-    printf("  --transport TRANSPORT\n\tucx[default], rdma\n");
     exit(0);
 }
 
@@ -127,7 +125,6 @@ typedef enum priskv_short_arg {
     OPTARG_VERIFY_CLIENT,
     OPTARG_ACL,
     OPTARG_BACKEND,
-    OPTARG_TRANSPORT,
 } priskv_short_arg;
 
 static const char *priskv_short_opts = "a:p:A:P:f:c:s:K:k:v:b:t:Bl:L:e:u:h";
@@ -142,7 +139,6 @@ static struct option priskv_long_opts[] = {
     {"http-verify-client", required_argument, 0, OPTARG_VERIFY_CLIENT},
     {"acl", required_argument, 0, OPTARG_ACL},
     {"backend", required_argument, 0, OPTARG_BACKEND},
-    {"transport", required_argument, 0, OPTARG_TRANSPORT},
     {"file", required_argument, 0, 'f'},
     {"max-inflight-command", required_argument, 0, 'c'},
     {"max-sgls", required_argument, 0, 's'},
@@ -331,16 +327,6 @@ static void priskv_parsr_arg(int argc, char *argv[])
             tiering_enabled = true;
             break;
 
-        case OPTARG_TRANSPORT:
-            if (!strcmp(optarg, "ucx")) {
-                transport_backend = PRISKV_TRANSPORT_BACKEND_UCX;
-            } else if (!strcmp(optarg, "rdma")) {
-                transport_backend = PRISKV_TRANSPORT_BACKEND_RDMA;
-            } else {
-                priskv_showhelp();
-            }
-            break;
-
         case 'h':
         default:
             priskv_showhelp();
@@ -385,11 +371,11 @@ static void *priskv_server_create_kv()
     return kv;
 }
 
-static priskv_transport_driver *g_transport_driver = NULL;
+extern priskv_transport_driver *g_transport_driver;
 
 static void __priskv_transport_process(evutil_socket_t fd, short events, void *arg)
 {
-    priskv_transport_process(g_transport_driver);
+    priskv_transport_process();
 }
 
 static int priskv_server_start(struct event_base *evbase)
@@ -417,16 +403,11 @@ static int priskv_server_start(struct event_base *evbase)
     priskv_set_expire_routine_interval(g_kv, expire_routine_interval);
     priskv_expire_routine(bgthread, g_kv);
 
-    g_transport_driver = priskv_transport_init(transport_backend);
-    if (!g_transport_driver) {
+    if (priskv_transport_listen(addresses, naddr, port, g_kv, &conn_cap)) {
         return -1;
     }
 
-    if (priskv_transport_listen(g_transport_driver, addresses, naddr, port, g_kv, &conn_cap)) {
-        return -1;
-    }
-
-    ev = event_new(evbase, priskv_transport_get_fd(g_transport_driver), EV_READ | EV_PERSIST, __priskv_transport_process, NULL);
+    ev = event_new(evbase, priskv_transport_get_fd(), EV_READ | EV_PERSIST, __priskv_transport_process, NULL);
 
     return event_add(ev, NULL);
 };

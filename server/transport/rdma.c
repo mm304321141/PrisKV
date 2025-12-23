@@ -43,25 +43,19 @@
 #include <stdio.h>
 #include <sys/time.h>
 
+#include "../acl.h"
+#include "../backend/backend.h"
+#include "../crc.h"
+#include "../kv.h"
+#include "../memory.h"
 #include "transport.h"
 #include "priskv-protocol.h"
 #include "priskv-protocol-helper.h"
 #include "priskv-log.h"
 #include "priskv-utils.h"
-#include "acl.h"
-#include "kv.h"
 #include "priskv-event.h"
 #include "priskv-threads.h"
 #include "list.h"
-#include "memory.h"
-#include "crc.h"
-#include "backend/backend.h"
-
-extern priskv_threadpool *g_threadpool;
-
-static priskv_transport_server g_rdma_server = {
-    .epollfd = -1,
-};
 
 #define PRISKV_RDMA_DEF_ADDR(id)                                                                   \
     char local_addr[PRISKV_ADDR_LEN] = {0};                                                        \
@@ -69,13 +63,14 @@ static priskv_transport_server g_rdma_server = {
     priskv_inet_ntop(rdma_get_local_addr(id), local_addr);                                         \
     priskv_inet_ntop(rdma_get_peer_addr(id), peer_addr);
 
+extern priskv_transport_server g_transport_server;
+extern priskv_threadpool *g_threadpool;
+
 static uint32_t priskv_rdma_max_rw_size = 1024 * 1024 * 1024;
 
-priskv_transport_driver priskv_transport_driver_rdma;
 static void priskv_rdma_handle_cm(int fd, void *opaque, uint32_t events);
 
 static int priskv_rdma_mem_new(priskv_transport_conn *conn, priskv_transport_mem *rmem,
-    peer_cap.max_key_length = be16toh(client->conn_cap.max_key_length);
                                const char *name, uint32_t size)
 {
     uint32_t flags = IBV_ACCESS_LOCAL_WRITE;
@@ -90,8 +85,8 @@ static int priskv_rdma_mem_new(priskv_transport_conn *conn, priskv_transport_mem
         goto error;
     }
 
-    rmem->mr = ibv_reg_mr(conn->cm_id->pd, buf, size, flags);
-    if (!rmem->mr) {
+    rmem->memh.rdma_mr = ibv_reg_mr(conn->cm_id->pd, buf, size, flags);
+    if (!rmem->memh.rdma_mr) {
         priskv_log_error("RDMA: failed to reg MR for %s buffer: %m\n", name);
         ret = -errno;
         goto free_mem;
@@ -116,8 +111,8 @@ error:
 
 static void priskv_rdma_mem_free(priskv_transport_conn *conn, priskv_transport_mem *rmem)
 {
-    if (rmem->mr) {
-        ibv_dereg_mr(rmem->mr);
+    if (rmem->memh.rdma_mr) {
+        ibv_dereg_mr(rmem->memh.rdma_mr);
     }
 
     if (rmem->buf) {
@@ -153,10 +148,10 @@ static int priskv_rdma_listen_one(char *addr, int port, void *kv, priskv_transpo
     hints.ai_port_space = RDMA_PS_TCP;
     ret = rdma_getaddrinfo(addr, _port, &hints, &servinfo);
     if (ret) {
-        priskv_log_error("RDMA: getaddrinfo %s failed: %s", addr, gai_strerror(ret));
+        priskv_log_error("RDMA: getaddrinfo %s failed: %s\n", addr, gai_strerror(ret));
         return ret;
     } else if (!servinfo) {
-        priskv_log_error("RDMA: getaddrinfo %s: no availabe address", addr);
+        priskv_log_error("RDMA: getaddrinfo %s: no availabe address\n", addr);
         return -EINVAL;
     }
 
@@ -211,11 +206,11 @@ static int priskv_rdma_listen_one(char *addr, int port, void *kv, priskv_transpo
 
     priskv_log_debug("RDMA: Value buffer %p, length %ld\n", value_base, size);
 
-    listener = &g_rdma_server.listeners[g_rdma_server.nlisteners++];
+    listener = &g_transport_server.listeners[g_transport_server.nlisteners++];
     listener->cm_id = listen_cmid;
     listener->value_base = value_base;
     listener->kv = kv;
-    listener->value_mr = value_mr;
+    listener->value_memh.rdma_mr = value_mr;
     listener->conn_cap = *cap;
     listener->s.nclients = 0;
     list_head_init(&listener->s.head);
@@ -250,20 +245,20 @@ int priskv_rdma_listen(char **addr, int naddr, int port, void *kv, priskv_transp
         }
     }
 
-    g_rdma_server.kv = kv;
+    g_transport_server.kv = kv;
 
-    g_rdma_server.epollfd = epoll_create(g_rdma_server.nlisteners);
-    if (g_rdma_server.epollfd == -1) {
+    g_transport_server.epollfd = epoll_create(g_transport_server.nlisteners);
+    if (g_transport_server.epollfd == -1) {
         priskv_log_error("RDMA: failed to create epoll fd %m\n");
         return -1;
     }
 
-    for (int i = 0; i < g_rdma_server.nlisteners; i++) {
-        listener = &g_rdma_server.listeners[i];
+    for (int i = 0; i < g_transport_server.nlisteners; i++) {
+        listener = &g_transport_server.listeners[i];
         PRISKV_RDMA_DEF_ADDR(listener->cm_id);
 
         priskv_set_fd_handler(listener->cm_id->channel->fd, priskv_rdma_handle_cm, NULL, listener);
-        if (priskv_add_event_fd(g_rdma_server.epollfd, listener->cm_id->channel->fd)) {
+        if (priskv_add_event_fd(g_transport_server.epollfd, listener->cm_id->channel->fd)) {
             priskv_log_error("RDMA: failed to add listen fd into epoll fd %m\n");
             return -1;
         }
@@ -299,7 +294,7 @@ static void priskv_rdma_get_clients(priskv_transport_conn *listener,
     pthread_spin_unlock(&listener->lock);
 }
 
-static void priskv_rdma_free_clients(priskv_rdma_client *clients)
+static void priskv_rdma_free_clients(priskv_transport_client *clients)
 {
     free(clients);
 }
@@ -308,21 +303,21 @@ priskv_transport_listener *priskv_rdma_get_listeners(int *nlisteners)
 {
     priskv_transport_listener *listeners;
 
-    *nlisteners = g_rdma_server.nlisteners;
+    *nlisteners = g_transport_server.nlisteners;
     listeners = calloc(*nlisteners, sizeof(priskv_transport_listener));
 
     for (int i = 0; i < *nlisteners; i++) {
-        PRISKV_RDMA_DEF_ADDR(g_rdma_server.listeners[i].cm_id);
+        PRISKV_RDMA_DEF_ADDR(g_transport_server.listeners[i].cm_id);
 
         memcpy(listeners[i].address, local_addr, strlen(local_addr) + 1);
-        priskv_rdma_get_clients(&g_rdma_server.listeners[i], &listeners[i].clients,
+        priskv_rdma_get_clients(&g_transport_server.listeners[i], &listeners[i].clients,
                                 &listeners[i].nclients);
     }
 
     return listeners;
 }
 
-void priskv_rdma_free_listeners(priskv_rdma_listener *listeners, int nlisteners)
+void priskv_rdma_free_listeners(priskv_transport_listener *listeners, int nlisteners)
 {
     for (int i = 0; i < nlisteners; i++) {
         priskv_rdma_free_clients(listeners[i].clients);
@@ -332,20 +327,12 @@ void priskv_rdma_free_listeners(priskv_rdma_listener *listeners, int nlisteners)
 
 int priskv_rdma_get_fd(void)
 {
-    return g_rdma_server.epollfd;
+    return g_transport_server.epollfd;
 }
 
 void *priskv_rdma_get_kv(void)
 {
-    return g_rdma_server.kv;
-}
-
-/* use 64 bytes aligned request buffer. */
-static inline unsigned int priskv_request_size_aligend(priskv_transport_conn *conn)
-{
-    uint16_t s = priskv_request_size(conn->conn_cap.max_sgl, conn->conn_cap.max_key_length);
-
-    return ALIGN_UP(s, 64);
+    return g_transport_server.kv;
 }
 
 #define PRISKV_RDMA_RESPONSE_FREE_STATUS 0xffff
@@ -370,7 +357,8 @@ static int priskv_rdma_new_ctrl_buffer(priskv_transport_conn *conn)
     uint32_t buf_size;
 
     /* #step 1, prepare buffer & MR for request from client */
-    size = priskv_request_size_aligend(conn);
+    size =
+        priskv_rdma_max_request_size_aligned(conn->conn_cap.max_sgl, conn->conn_cap.max_key_length);
     buf_size = (uint32_t)size * priskv_rdma_wr_size(conn);
     if (priskv_rdma_mem_new(conn, &conn->rmem[PRISKV_TRANSPORT_MEM_REQ], "Request", buf_size)) {
         goto error;
@@ -479,7 +467,7 @@ static int priskv_rdma_send_response(priskv_transport_conn *conn, uint64_t reque
 
     rsge.addr = (uint64_t)resp;
     rsge.length = sizeof(priskv_response);
-    rsge.lkey = rmem->mr->lkey;
+    rsge.lkey = rmem->memh.rdma_mr->lkey;
 
     wr.wr_id = (uint64_t)resp;
     wr.sg_list = &rsge;
@@ -500,9 +488,10 @@ static int priskv_rdma_send_response(priskv_transport_conn *conn, uint64_t reque
     return ret;
 }
 
-static int priskv_rdma_rw_req(priskv_transport_conn *conn, priskv_request *req, struct ibv_mr *mr,
-                              uint8_t *val, uint32_t valuelen, bool set, void (*cb)(void *),
-                              void *cbarg, bool defer_resp, priskv_transport_rw_work **work_out)
+static int priskv_rdma_rw_req(priskv_transport_conn *conn, priskv_request *req,
+                              priskv_transport_memh *memh, uint8_t *val, uint32_t valuelen,
+                              bool set, void (*cb)(void *), void *cbarg, bool defer_resp,
+                              priskv_transport_rw_work **work_out)
 {
     priskv_transport_rw_work *work;
     uint32_t offset = 0;
@@ -523,7 +512,7 @@ static int priskv_rdma_rw_req(priskv_transport_conn *conn, priskv_request *req, 
 
     work->conn = conn;
     work->req = req;
-    work->mr = mr;
+    work->memh.rdma_mr = memh->rdma_mr;
     work->request_id = req->request_id; /* be64 */
     work->valuelen = valuelen;
     work->completed = 0;
@@ -545,11 +534,12 @@ static int priskv_rdma_rw_req(priskv_transport_conn *conn, priskv_request *req, 
         uint32_t sgl_offset = 0;
 
         wr.wr.rdma.rkey = be32toh(sgl->key);
+        work->rdma_rkey = wr.wr.rdma.rkey;
         do {
             wr.wr.rdma.remote_addr = be64toh(sgl->addr) + sgl_offset;
 
             sge.addr = (uint64_t)val + offset + sgl_offset;
-            sge.lkey = mr->lkey;
+            sge.lkey = memh->rdma_mr->lkey;
             sge.length = priskv_min_u32(sgl_length - sgl_offset, valuelen);
             sge.length = priskv_min_u32(sge.length, priskv_rdma_max_rw_size);
 
@@ -596,8 +586,9 @@ static int priskv_rdma_recv_req(priskv_transport_conn *conn, uint8_t *req)
     struct ibv_sge sge;
     struct ibv_recv_wr recv_wr, *bad_wr;
     priskv_transport_mem *rmem = &conn->rmem[PRISKV_TRANSPORT_MEM_REQ];
-    uint32_t lkey = rmem->mr->lkey;
-    uint16_t req_buf_size = priskv_request_size_aligend(conn);
+    uint32_t lkey = rmem->memh.rdma_mr->lkey;
+    uint16_t req_buf_size =
+        priskv_rdma_max_request_size_aligned(conn->conn_cap.max_sgl, conn->conn_cap.max_key_length);
     int ret;
 
     assert((req >= rmem->buf) && (req < rmem->buf + rmem->buf_size));
@@ -679,7 +670,7 @@ poll_cq:
         gettimeofday(&server_metadata_recv_time, NULL);
         req->runtime.server_metadata_recv_time = server_metadata_recv_time;
 
-        if (priskv_transport_handle_recv(&priskv_transport_driver_rdma, conn, req, wc.byte_len)) {
+        if (priskv_transport_handle_recv(conn, req, wc.byte_len)) {
             goto error_close;
         }
         break;
@@ -695,7 +686,7 @@ poll_cq:
         gettimeofday(&server_data_recv_time, NULL);
         req->runtime.server_data_recv_time = server_data_recv_time;
 
-        if (priskv_transport_handle_rw(&priskv_transport_driver_rdma, conn, work)) {
+        if (priskv_transport_handle_rw(conn, work)) {
             goto error_close;
         }
 
@@ -709,7 +700,7 @@ poll_cq:
     }
 
     default:
-        priskv_log_error("unexpected opcode 0x%x", wc.opcode);
+        priskv_log_error("unexpected opcode 0x%x\n", wc.opcode);
         goto error_close;
     }
 
@@ -936,7 +927,7 @@ static void priskv_rdma_handle_established(struct rdma_cm_event *ev,
     /* initialize KV of client */
     client->value_base = listener->value_base;
     client->kv = listener->kv;
-    client->value_mr = listener->value_mr;
+    client->value_memh.rdma_mr = listener->value_memh.rdma_mr;
 
     /* use the idlest worker thread handle CQ event(CM event is still handled by main thread) */
     priskv_set_fd_handler(client->comp_channel->fd, priskv_rdma_handle_cq, NULL, client);
@@ -1014,5 +1005,7 @@ priskv_transport_driver priskv_transport_driver_rdma = {
     .recv_req = priskv_rdma_recv_req,
     .mem_new = priskv_rdma_mem_new,
     .mem_free = priskv_rdma_mem_free,
+    .request_key_off = priskv_rdma_request_key_off,
+    .request_key = priskv_rdma_request_key,
     .close_client = priskv_rdma_close_client,
 };

@@ -109,7 +109,6 @@ typedef struct priskv_tiering_req {
     priskv_request *req;
     uint64_t request_id;
     priskv_transport_conn *conn;
-    priskv_transport_driver *transport;
 
     /* kv operation context */
     uint8_t *key;

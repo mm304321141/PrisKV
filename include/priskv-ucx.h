@@ -1,3 +1,17 @@
+// Copyright (c) 2025 ByteDance Ltd. and/or its affiliates
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #ifndef __PRISKV_UCX__
 #define __PRISKV_UCX__
 
@@ -15,7 +29,7 @@ extern "C"
 // forward declaration
 typedef struct priskv_ucx_worker priskv_ucx_worker;
 typedef struct priskv_ucx_ep priskv_ucx_ep;
-typedef struct priskv_ucx_conn_request;
+typedef struct priskv_ucx_conn_request priskv_ucx_conn_request;
 
 typedef struct priskv_ucx_context {
     ucp_context_h handle;
@@ -35,7 +49,6 @@ typedef struct priskv_ucx_payload {
         } tag_recv;
         struct {
             uint64_t raddr;
-            ucs_memory_type_t rtype;
         } rma;
     };
 } priskv_ucx_payload;
@@ -51,16 +64,18 @@ typedef struct priskv_ucx_memh {
     ucs_memory_type_t type;
     uint64_t addr;
     size_t len;
-    priskv_ucx_rkey rkey;
+    void *rkey_buffer;
+    size_t rkey_length;
 } priskv_ucx_memh;
 
 typedef void (*priskv_ucx_request_cb)(ucs_status_t status, void *arg);
-typedef void (*priskv_ucx_tag_recv_cb)(ucs_status_t status, ucp_tag_t sender_tag, size_t length, void *arg);
+typedef void (*priskv_ucx_tag_recv_cb)(ucs_status_t status, ucp_tag_t sender_tag, size_t length,
+                                       void *arg);
 typedef struct priskv_ucx_request {
     const char *name;
+    void *key;
     void *handle;
     ucs_status_t status;
-    pthread_mutex_t status_mu;
     priskv_ucx_worker *worker;
     priskv_ucx_ep *ep;
     priskv_ucx_payload payload;
@@ -76,11 +91,15 @@ typedef struct priskv_ucx_worker {
     priskv_ucx_context *context;
     ucp_worker_h handle;
     int efd;
+    uint64_t client_id;
+    ucp_address_t *address;
+    uint32_t address_len;
 } priskv_ucx_worker;
 
 typedef struct priskv_ucx_listener {
     priskv_ucx_worker *worker;
     ucp_listener_h handle;
+    priskv_ucx_conn_request *conn_request;
     char addr[PRISKV_ADDR_LEN];
 } priskv_ucx_listener;
 
@@ -95,6 +114,7 @@ typedef struct priskv_ucx_conn_request {
 
 typedef void (*priskv_ucx_ep_close_cb)(ucs_status_t status, void *arg);
 typedef struct priskv_ucx_ep {
+    char name[UCP_ENTITY_NAME_MAX];
     priskv_ucx_worker *worker;
     ucp_ep_h handle;
     ucs_status_t status;
@@ -102,6 +122,7 @@ typedef struct priskv_ucx_ep {
     priskv_ucx_ep_close_cb close_cb;
     void *close_cb_data;
     uint8_t paired_worker_ep;
+    ucp_ep_attr_t attr;
 } priskv_ucx_ep;
 
 /**
@@ -121,7 +142,7 @@ typedef struct priskv_ucx_ep {
             break;                                                                                 \
         default:                                                                                   \
             const char *status_str = ucs_status_string(STATUS);                                    \
-            priskv_log_error(MSG ", status: %s", status_str);                                      \
+            priskv_log_error(MSG ", status: %s\n", status_str);                                    \
             CLEANUP;                                                                               \
             return RET;                                                                            \
         }                                                                                          \
@@ -169,7 +190,7 @@ priskv_ucx_memh *priskv_ucx_mmap(priskv_ucx_context *context, void *buffer, size
  * @param memh The UCX memory handle.
  * @return ucs_status_t The status of the unmap operation.
  */
-ucs_status_t priskv_ucx_unmap(priskv_ucx_memh *memh);
+ucs_status_t priskv_ucx_munmap(priskv_ucx_memh *memh);
 
 /**
  * @brief Cancel a UCX request.
@@ -183,10 +204,10 @@ ucs_status_t priskv_ucx_request_cancel(priskv_ucx_request *request);
  * @brief Create a UCX worker.
  *
  * @param context The UCX context.
+ * @param client_id The client ID.
  * @return priskv_ucx_worker* The created UCX worker.
  */
-priskv_ucx_worker *priskv_ucx_worker_create(priskv_ucx_context *context);
-                                            
+priskv_ucx_worker *priskv_ucx_worker_create(priskv_ucx_context *context, uint64_t client_id);
 
 /**
  * @brief Post a non-blocking tag receive request.
@@ -224,6 +245,13 @@ ucs_status_ptr_t priskv_ucx_worker_post_flush(priskv_ucx_worker *worker, priskv_
 int priskv_ucx_worker_progress(priskv_ucx_worker *worker);
 
 /**
+ * @brief Signal a UCX worker.
+ *
+ * @param worker The UCX worker to signal.
+ */
+void priskv_ucx_worker_signal(priskv_ucx_worker *worker);
+
+/**
  * @brief Destroy a UCX worker.
  *
  * @param worker The UCX worker to destroy.
@@ -243,8 +271,7 @@ ucs_status_t priskv_ucx_worker_destroy(priskv_ucx_worker *worker);
  */
 priskv_ucx_listener *priskv_ucx_listener_create(priskv_ucx_worker *worker,
                                                 const char *ip_or_hostname, uint16_t port,
-                                                priskv_ucx_conn_cb conn_cb,
-                                                void *conn_cb_data);
+                                                priskv_ucx_conn_cb conn_cb, void *conn_cb_data);
 
 /**
  * @brief Accept a connection request on a UCX listener.
@@ -266,7 +293,8 @@ priskv_ucx_ep *priskv_ucx_listener_accept(priskv_ucx_listener *listener,
  * @param conn_req The connection request handle.
  * @return ucs_status_t The status of the reject operation.
  */
-ucs_status_t priskv_ucx_listener_reject(priskv_ucx_listener *listener, priskv_ucx_conn_request *conn_req);
+ucs_status_t priskv_ucx_listener_reject(priskv_ucx_listener *listener,
+                                        priskv_ucx_conn_request *conn_req);
 
 /**
  * @brief Destroy a UCX listener.
@@ -277,19 +305,30 @@ ucs_status_t priskv_ucx_listener_reject(priskv_ucx_listener *listener, priskv_uc
 ucs_status_t priskv_ucx_listener_destroy(priskv_ucx_listener *listener);
 
 /**
+ * @brief Create a UCX endpoint from a worker address.
+ *
+ * @param worker The UCX worker.
+ * @param addr The worker address.
+ * @param close_cb The callback function to invoke when the endpoint is closed.
+ * @param close_cb_data User data to pass to the callback.
+ * @return priskv_ucx_ep* The created UCX endpoint.
+ */
+priskv_ucx_ep *priskv_ucx_ep_create_from_worker_addr(priskv_ucx_worker *worker, ucp_address_t *addr,
+                                                     priskv_ucx_ep_close_cb close_cb,
+                                                     void *close_cb_data);
+/**
  * @brief Create a UCX endpoint from an IP address or hostname.
  *
  * @param worker The UCX worker.
  * @param ip_or_hostname The IP address or hostname to connect to.
  * @param port The port to connect to.
- * @param client_id The client ID to be sent to the server.
  * @param close_cb The callback function to invoke when the endpoint is closed.
  * @param close_cb_data User data to pass to the callback.
  * @return priskv_ucx_ep* The created UCX endpoint.
  */
 priskv_ucx_ep *priskv_ucx_ep_create_from_addr(priskv_ucx_worker *worker, const char *ip_or_hostname,
-                                              uint16_t port, uint64_t client_id,
-                                              priskv_ucx_ep_close_cb close_cb, void *close_cb_data);
+                                              uint16_t port, priskv_ucx_ep_close_cb close_cb,
+                                              void *close_cb_data);
 
 /**
  * @brief Post a non-blocking tag receive request.
@@ -329,13 +368,13 @@ ucs_status_ptr_t priskv_ucx_ep_post_tag_send(priskv_ucx_ep *ep, void *buffer, si
  * @param buffer The buffer to send.
  * @param count The number of bytes to send.
  * @param rkey The remote key to use.
- * @param roffset The remote offset to use.
+ * @param raddr The remote address to write to.
  * @param cb The callback function to invoke when the operation completes.
  * @param cb_data User data to pass to the callback.
  * @return ucs_status_ptr_t The status or pointer to the request handle.
  */
 ucs_status_ptr_t priskv_ucx_ep_post_put(priskv_ucx_ep *ep, void *buffer, size_t count,
-                                        priskv_ucx_rkey *rkey, uint64_t roffset,
+                                        priskv_ucx_rkey *rkey, uint64_t raddr,
                                         priskv_ucx_request_cb cb, void *cb_data);
 
 /**
@@ -345,13 +384,13 @@ ucs_status_ptr_t priskv_ucx_ep_post_put(priskv_ucx_ep *ep, void *buffer, size_t 
  * @param buffer The buffer to receive.
  * @param count The number of bytes to receive.
  * @param rkey The remote key to use.
- * @param roffset The remote offset to use.
+ * @param raddr The remote address to read from.
  * @param cb The callback function to invoke when the operation completes.
  * @param cb_data User data to pass to the callback.
  * @return ucs_status_ptr_t The status or pointer to the request handle.
  */
 ucs_status_ptr_t priskv_ucx_ep_post_get(priskv_ucx_ep *ep, void *buffer, size_t count,
-                                        priskv_ucx_rkey *rkey, uint64_t roffset,
+                                        priskv_ucx_rkey *rkey, uint64_t raddr,
                                         priskv_ucx_request_cb cb, void *cb_data);
 
 /**
@@ -364,6 +403,22 @@ ucs_status_ptr_t priskv_ucx_ep_post_get(priskv_ucx_ep *ep, void *buffer, size_t 
  */
 ucs_status_ptr_t priskv_ucx_ep_post_flush(priskv_ucx_ep *ep, priskv_ucx_request_cb cb,
                                           void *cb_data);
+
+/**
+ * @brief Get the local address of a UCX endpoint.
+ *
+ * @param ep The UCX endpoint.
+ * @return struct sockaddr_storage* The local address of the endpoint.
+ */
+struct sockaddr_storage *priskv_ucx_ep_get_local_addr(priskv_ucx_ep *ep);
+
+/**
+ * @brief Get the peer address of a UCX endpoint.
+ *
+ * @param ep The UCX endpoint.
+ * @return struct sockaddr_storage* The peer address of the endpoint.
+ */
+struct sockaddr_storage *priskv_ucx_ep_get_peer_addr(priskv_ucx_ep *ep);
 
 /**
  * @brief Destroy a UCX endpoint.

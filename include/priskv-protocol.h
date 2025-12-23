@@ -40,14 +40,14 @@ extern "C"
  * data buffer.
  */
 typedef struct priskv_keyed_sgl {
+    uint64_t addr;
     uint32_t length;
     union {
         struct {
-            uint64_t addr;
             uint32_t key;
         };  // rdma
         struct {
-            uint64_t offset;
+            uint32_t packed_rkey_len;
             uint8_t packed_rkey[0];
         };  // ucx
     };
@@ -168,6 +168,22 @@ typedef struct priskv_cm_cap {
     uint8_t reserved[16];
 } priskv_cm_cap;
 
+typedef struct __attribute__((packed)) priskv_cm_ucx_handshake {
+    uint8_t flag;  // 0: reject, 1: others
+    union {
+        struct __attribute__((packed)) {
+            uint16_t version;
+            uint16_t status;
+            uint64_t value;
+        };  // reject
+        struct __attribute__((packed)) {
+            priskv_cm_cap cap;
+            uint32_t address_len;
+            uint8_t address[0];
+        };  // others
+    };
+} priskv_cm_ucx_handshake;
+
 /*
  * CM status
  */
@@ -178,6 +194,7 @@ typedef enum priskv_cm_status {
     PRISKV_CM_REJ_STATUS_INVALID_KEY_LENGTH = 0x04,
     PRISKV_CM_REJ_STATUS_INVALID_INFLIGHT_COMMAND = 0x05,
     PRISKV_CM_REJ_STATUS_ACL_REFUSE = 0x06,
+    PRISKV_CM_REJ_STATUS_INVALID_WORKER_ADDR = 0x07,
 
     PRISKV_CM_REJ_STATUS_SERVER_ERROR = 0x10
 } priskv_cm_status;
@@ -193,8 +210,9 @@ typedef struct priskv_cm_rej {
 } priskv_cm_rej;
 
 typedef enum priskv_proto_tag {
-    PRISKV_PROTO_TAG_CAP = 0x01,
+    PRISKV_PROTO_TAG_HANDSHAKE = 0x01,
     PRISKV_PROTO_TAG_CTRL = 0x02,
+    PRISKV_PROTO_FULL_TAG_MASK = ~0LL,
 } priskv_proto_tag;
 
 /*

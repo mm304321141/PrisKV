@@ -39,7 +39,7 @@
 #include "acl.h"
 #include "memory.h"
 #include "kv.h"
-#include "transport.h"
+#include "transport/transport.h"
 
 void priskv_info_get_acl(void *data)
 {
@@ -184,7 +184,7 @@ void priskv_info_get_cpu(void *data)
     pid_t pid = getpid();
     int ret = get_process_cpu_time(pid, &used_cpu_user_ticks, &used_cpu_sys_ticks, &clock_ticks);
     if (!ret) {
-        priskv_log_warn("failed to get process cpu time");
+        priskv_log_warn("failed to get process cpu time\n");
     }
 
     info->used_cpu_sys_ticks = (uint64_t)used_cpu_sys_ticks;

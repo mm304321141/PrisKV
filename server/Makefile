@@ -93,4 +93,5 @@ clean:
 format:
 	$(FMT) -i *.c *.h
 	$(FMT) -i backend/*.c backend/*.h
+	$(FMT) -i transport/*.c transport/*.h
 	make -C test format

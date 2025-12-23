@@ -34,7 +34,7 @@
 #include "priskv-log.h"
 #include "priskv-logo.h"
 
-#include "transport.h"
+#include "transport/transport.h"
 #include "memory.h"
 #include "priskv-threads.h"
 
