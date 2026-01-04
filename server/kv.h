@@ -34,6 +34,7 @@ extern "C"
 
 #include <stdint.h>
 
+#include "shm.h"
 #include "priskv-threads.h"
 #include "priskv-protocol.h"
 #include "backend/backend.h"
@@ -44,7 +45,7 @@ typedef struct priskv_transport_conn priskv_transport_conn;
 #define PRISKV_KV_DEFAULT_EXPIRE_ROUTINE_INTERVAL 600
 
 void *priskv_new_kv(uint8_t *key_base, uint8_t *value_base, uint32_t max_keys,
-                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks);
+                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks, cuda_ipc_handle_t* ipc_handle);
 
 void priskv_destroy_kv(void *kv);
 

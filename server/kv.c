@@ -92,6 +92,7 @@ typedef struct priskv_kv {
     void *key_slab;    /* key handle of slab */
     uint8_t *key_base; /* key memory base address */
 
+    cuda_ipc_handle_t* ipc_handle;
     void *value_buddy;                /* buddy handle of value */
     uint8_t *value_base;              /* buddy memory base address */
     uint32_t expire_routine_interval; /* interval to run expire routine */
@@ -156,7 +157,7 @@ static inline uint32_t calculate_hash_bucket_count(uint32_t max_keys)
 }
 
 void *priskv_new_kv(uint8_t *key_base, uint8_t *value_base, uint32_t max_keys,
-                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks)
+                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks, cuda_ipc_handle_t* ipc_handle)
 {
     priskv_kv *kv;
     uint32_t bucket_count;
@@ -202,6 +203,7 @@ void *priskv_new_kv(uint8_t *key_base, uint8_t *value_base, uint32_t max_keys,
     assert(kv->key_slab);
 
     /* step 5: create buddy for values */
+    kv->ipc_handle = ipc_handle;
     kv->value_base = value_base;
     kv->value_buddy = priskv_buddy_create(value_base, value_blocks, value_block_size);
     assert(kv->value_base == priskv_buddy_base(kv->value_buddy));
