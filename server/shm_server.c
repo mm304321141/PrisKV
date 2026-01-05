@@ -26,51 +26,13 @@
 #include "shm.h"
 #include "kv.h"
 
-// htobe64 htobe32 htobe16
-// be16toh be32toh be64toh
-
-void on_connect(cuda_ipc_session_t* session);
-void on_disconnect(cuda_ipc_session_t* session);
-void send(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
-void on_recv(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
-
-typedef enum shm_msg_id {
-    SHM_MSG_REQ_SET_KEY = 0x00,
-    SHM_MSG_RESP_SET_KEY = 0x10,
-    SHM_MSG_REQ_SET_KEY_END = 0x01,
-    SHM_MSG_RESP_SET_KEY_END = 0x11,
-    SHM_MSG_REQ_GET_KEY = 0x02,
-    SHM_MSG_RESP_GET_KEY = 0x12,
-    SHM_MSG_REQ_GET_KEY_END = 0x03,
-    SHM_MSG_RESP_GET_KEY_END = 0x13,
-} shm_msg_id_t;
-
-// client:
-
-int shm_set_key(cuda_ipc_session_t* session, uint16_t keylen, uint32_t valuelen,
-                        shm_set_key_result* result) {
-
-}
-int shm_set_key_end(cuda_ipc_session_t* session, void* handle, uint8_t *key, uint16_t keylen, uint8_t *value,
-            uint32_t valuelen, uint64_t token);
-
-
-int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result* result);
-int shm_get_key_end(cuda_ipc_session_t* session, void* handle);
-
-
 // server:
 
-
-cuda_ipc_handle_t* get_ipc_handle() {
-    return nullptr;     // TODO
-}
-int shm_ipc_allocate(cuda_ipc_handle_t** ipc_handle, void** ptr, uint64_t size) {
+cuda_ipc_handle_t get_ipc_handle() {
     // TODO
-    return -1;
-}
-void shm_ipc_free(cuda_ipc_handle_t** ipc_handle, void* ptr) {
-    // TODO
+    cuda_ipc_handle_t ipc_handle;
+    ipc_handle.id = 0;
+    return ipc_handle;
 }
 
 typedef struct hash_map_entry {
@@ -172,8 +134,6 @@ int hash_map_delete(void* map, uint8_t* key, uint16_t keylen) {
 
 
 
-
-
 typedef struct shm_keynode_holder {
     hash_map_entry_t entry;
     uint64_t session_id;
@@ -212,12 +172,188 @@ void delete_pinned_value(hash_map_entry_t* entry) {
 void* session_context_map = NULL;
 void* priskv_ptr = NULL;
 
-void init_shm() {
+#define READ_UINT(width) \
+bool shm_read_uint##width(uint8_t** msg, uint##width* value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width) > end) {\
+        return false;\
+    }\
+    memcpy(value, *msg, sizeof(uint##width));\
+    *value = be##width##toh(*value);\
+    *msg += sizeof(uint##width);\
+    return true;\
+}
+
+READ_UINT(16)
+READ_UINT(32)
+READ_UINT(64)
+
+
+#define WRITE_UINT(width) \
+bool shm_write_uint##width(uint8_t** msg, uint##width value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width) > end) {\
+        return false;\
+    }\
+    value = htobe##width(value);\
+    memcpy(*msg, &value, sizeof(uint##width));\
+    *msg += sizeof(uint##width);\
+    return true;\
+}
+
+WRITE_UINT(16)
+WRITE_UINT(32)
+WRITE_UINT(64)
+
+void shm_on_connect(cuda_ipc_session_t* session) {
+    // do nothing
+}
+
+void shm_on_disconnect(cuda_ipc_session_t* session) {
+    hash_map_delete(session_context_map, (uint8_t*)&session->id, sizeof(uint64_t));
+}
+
+void shm_send(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen) {
+    // TODO: send msg to client
+}
+
+void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen) {
+    uint8_t* msg_end = msg + msglen;
+    int ret;
+    switch (msg_id) {
+        case SHM_MSG_ID_SET_KEY:
+        {
+            uint64_t cb, ctx;
+            uint8_t *key;
+            uint16_t keylen;
+            uint32_t valuelen;
+            shm_set_key_result result;
+            uint8_t resp_buf[64];
+            uint8_t* resp = resp_buf;
+            uint8_t* resp_end = resp_buf + sizeof(uint64_t);
+
+            if (!shm_read_uint64(&msg, &cb, msg_end)) {
+               goto on_err;
+            }
+            if (!shm_read_uint64(&msg, &ctx, msg_end)) {
+               goto on_err;
+            }
+            if (!shm_read_uint16(&msg, &keylen, msg_end)) {
+               goto on_err;
+            }
+            if (!shm_read_uint32(&msg, &valuelen, msg_end)) {
+               goto on_err;
+            }
+            if (keylen + valuelen > msglen - (msg - msg_end)) {
+               goto on_err;
+            }
+            key = msg;
+            ret = shm_set_key(session, key, keylen, valuelen, &result);
+            if (ret != 0) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, cb, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, ctx, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, (uint64_t)result.handle, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, result.value_off, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, result.ipc_handle.id, resp_end)) {
+                goto on_err;
+            }
+            shm_send(session, SHM_MSG_RESP_SET_KEY, resp_buf, resp - resp_buf);
+        }
+        break;
+    case SHM_MSG_REQ_SET_KEY_END:
+        {
+            uint64_t handle;
+            if (!shm_read_uint64(&msg, &handle, msg_end)) {
+               goto on_err;
+            }
+            ret = shm_set_key_end(session, (void*)handle);
+            if (ret != 0) {
+                goto on_err;
+            }
+        }
+        break;
+    case SHM_MSG_REQ_GET_KEY:
+        {
+            uint64_t cb, ctx;
+            uint8_t *key;
+            uint16_t keylen;
+            shm_get_key_result result;
+            uint8_t resp_buf[64];
+            uint8_t* resp = resp_buf;
+            uint8_t* resp_end = resp_buf + sizeof(uint64_t);
+
+            if (!shm_read_uint64(&msg, &cb, msg_end)) {
+               goto on_err;
+            }
+            if (!shm_read_uint64(&msg, &ctx, msg_end)) {
+               goto on_err;
+            }
+            if (!shm_read_uint16(&msg, &keylen, msg_end)) {
+               goto on_err;
+            }
+            if (keylen > msglen - (msg - msg_end)) {
+               goto on_err;
+            }
+            key = msg;
+            ret = shm_get_key(session, key, keylen, &result);
+            if (ret != 0) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, cb, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, ctx, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, (uint64_t)result.handle, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, result.value_off, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint32(&resp, result.valuelen, resp_end)) {
+                goto on_err;
+            }
+            if (!shm_write_uint64(&resp, result.ipc_handle.id, resp_end)) {
+                goto on_err;
+            }
+            shm_send(session, SHM_MSG_RESP_GET_KEY, resp_buf, resp - resp_buf);
+        }
+        break;
+    case SHM_MSG_REQ_GET_KEY_END:
+        {
+            uint64_t handle;
+            if (!shm_read_uint64(&msg, &handle, msg_end)) {
+               goto on_err;
+            }
+            ret = shm_get_key_end(session, (void*)handle);
+            if (ret != 0) {
+                goto on_err;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    return;
+on_err:
+    // TODO: send error msg to client
+}
+
+void shm_init() {
     session_context_map = hash_map_create(64, delete_session_context);
     priskv_ptr = NULL; // priskv_new_kv(...)
 }
 
-void deinit_shm() {
+void shm_destroy() {
     hash_map_destroy(session_context_map);
     session_context_map = NULL;
     priskv_destroy_kv(priskv_ptr);

@@ -50,39 +50,54 @@ void shm_ipc_free(cuda_ipc_handle_t** ipc_handle, void* ptr);
 
 // ipc:
 
-void on_connect(cuda_ipc_session_t* session);
-void on_disconnect(cuda_ipc_session_t* session);
-void send(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
-void on_recv(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
+typedef enum shm_msg_id {
+    SHM_MSG_REQ_SET_KEY = 0x00,
+    SHM_MSG_RESP_SET_KEY = 0x10,
+    SHM_MSG_REQ_SET_KEY_END = 0x01,
+    SHM_MSG_REQ_GET_KEY = 0x02,
+    SHM_MSG_RESP_GET_KEY = 0x12,
+    SHM_MSG_REQ_GET_KEY_END = 0x03,
+} shm_msg_id_t;
+
+
+void shm_on_connect(cuda_ipc_session_t* session);
+void shm_on_disconnect(cuda_ipc_session_t* session);
+void shm_send(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen);
+void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen);
 
 typedef struct shm_set_key_result {
     void* handle;
     uint64_t value_off;
-	cuda_ipc_handle_t* ipc_handle;
+	cuda_ipc_handle_t ipc_handle;
 } shm_set_key_result_t;
 
 typedef struct shm_get_key_result {
     void* handle;
     uint64_t value_off;
     uint32_t valuelen;
-	cuda_ipc_handle_t* ipc_handle;
+	cuda_ipc_handle_t ipc_handle;
 } shm_get_key_result_t;
 
 // client:
 #if SHM_HEADER_TYPE == SHM_HEADER_CLIENT
 
-int shm_set_key(cuda_ipc_session_t* session, uint8_t *key,uint16_t keylen, uint32_t valuelen,
-              shm_set_key_result_t* result);
-int shm_set_key_end(cuda_ipc_session_t* session, void* handle, uint8_t *key, uint16_t keylen, uint8_t *value,
-                  uint32_t valuelen, uint64_t token);
+typedef void (*shm_set_key_cb_t)(void* ctx, cuda_ipc_session_t* session, shm_set_key_result_t* result);
+typedef void (*shm_get_key_cb_t)(void* ctx, cuda_ipc_session_t* session, shm_get_key_result_t* result);
 
-int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result_t* result);
+int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint32_t valuelen,
+              shm_set_key_cb_t cb, void* ctx);
+int shm_set_key_end(cuda_ipc_session_t* session, void* handle);
+
+int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_cb_t cb, void* ctx);
 int shm_get_key_end(cuda_ipc_session_t* session, void* handle);
 
 #endif
 
 // server:
 #if SHM_HEADER_TYPE == SHM_HEADER_SERVER
+
+void shm_init();
+void shm_destroy();
 
 int shm_set_key(cuda_ipc_session_t* session, uint8_t *key,uint16_t keylen, uint32_t valuelen,
                          shm_set_key_result_t* result);
