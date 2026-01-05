@@ -26,17 +26,6 @@
 #include "shm.h"
 #include "kv.h"
 
-typedef enum shm_msg_id {
-    SHM_MSG_REQ_PUT_KEY_ALLOCATE = 0x00,
-    SHM_MSG_RESP_PUT_KEY_ALLOCATE = 0x10,
-    SHM_MSG_REQ_PUT_KEY = 0x01,
-    SHM_MSG_RESP_PUT_KEY = 0x11,
-    SHM_MSG_REQ_GET_KEY = 0x02,
-    SHM_MSG_RESP_GET_KEY = 0x12,
-    SHM_MSG_REQ_GET_KEY_END = 0x03,
-    SHM_MSG_RESP_GET_KEY_END = 0x13,
-} shm_msg_id_t;
-
 // htobe64 htobe32 htobe16
 // be16toh be32toh be64toh
 
@@ -45,18 +34,29 @@ void on_disconnect(cuda_ipc_session_t* session);
 void send(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
 void on_recv(cuda_ipc_session_t* session, uint32_t msg_id, void* msg, size_t msglen);
 
+typedef enum shm_msg_id {
+    SHM_MSG_REQ_SET_KEY = 0x00,
+    SHM_MSG_RESP_SET_KEY = 0x10,
+    SHM_MSG_REQ_SET_KEY_END = 0x01,
+    SHM_MSG_RESP_SET_KEY_END = 0x11,
+    SHM_MSG_REQ_GET_KEY = 0x02,
+    SHM_MSG_RESP_GET_KEY = 0x12,
+    SHM_MSG_REQ_GET_KEY_END = 0x03,
+    SHM_MSG_RESP_GET_KEY_END = 0x13,
+} shm_msg_id_t;
+
 // client:
 
-int shm_put_key_allocate(uint16_t keylen, uint32_t valuelen,
-                        put_key_allocate_result* result) {
+int shm_set_key(cuda_ipc_session_t* session, uint16_t keylen, uint32_t valuelen,
+                        shm_set_key_result* result) {
 
 }
-int shm_put_key(void* handle, uint8_t *key, uint16_t keylen, uint8_t *value,
+int shm_set_key_end(cuda_ipc_session_t* session, void* handle, uint8_t *key, uint16_t keylen, uint8_t *value,
             uint32_t valuelen, uint64_t token);
 
 
-int shm_get_key(uint8_t *key, uint16_t keylen, shm_get_key_result* result);
-int shm_get_key_end(void* handle);
+int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result* result);
+int shm_get_key_end(cuda_ipc_session_t* session, void* handle);
 
 
 // server:
@@ -65,11 +65,11 @@ int shm_get_key_end(void* handle);
 cuda_ipc_handle_t* get_ipc_handle() {
     return nullptr;     // TODO
 }
-int allocate_ipc_mem(cuda_ipc_handle_t** ipc_handle, void** ptr, uint64_t size) {
+int shm_ipc_allocate(cuda_ipc_handle_t** ipc_handle, void** ptr, uint64_t size) {
     // TODO
     return -1;
 }
-void free_ipc_mem(cuda_ipc_handle_t** ipc_handle, void* ptr) {
+void shm_ipc_free(cuda_ipc_handle_t** ipc_handle, void* ptr) {
     // TODO
 }
 
@@ -77,7 +77,6 @@ typedef struct hash_map_entry {
     void* next;
     void* key;
     uint64_t keylen;
-    void* value;
 } hash_map_entry_t;
 
 typedef struct hash_map_bucket {
@@ -175,26 +174,11 @@ int hash_map_delete(void* map, uint8_t* key, uint16_t keylen) {
 
 
 
-typedef struct shm_allocate_value {
-    hash_map_entry_t entry;
-    uint64_t session_id;
-    cuda_ipc_handle_t* ipc_handle;
-    priskv_key* node;
-    uint8_t *value;
-    uint32_t valuelen;
-} shm_allocate_value_t;
-
-typedef struct shm_pinned_value {
+typedef struct shm_keynode_holder {
     hash_map_entry_t entry;
     uint64_t session_id;
     priskv_key* node;
-    cuda_ipc_handle_t* ipc_handle;
-    uint8_t *value;
-    uint32_t valuelen;
-} shm_pinned_value_t;
-
-
-
+} shm_keynode_holder_t;
 
 typedef struct session_context {
     hash_map_entry_t entry;
@@ -204,23 +188,22 @@ typedef struct session_context {
 } session_context_t;
 
 void delete_session_context(hash_map_entry_t* entry) {
-    session_context_t* context = (session_context_t*)entry->value;
+    session_context_t* context = (session_context_t*)entry;
     hash_map_delete(context->shm_allocate_value_map, (uint8_t*)&context->id, sizeof(uint64_t));
     hash_map_delete(context->shm_pinned_value_map, (uint8_t*)&context->id, sizeof(uint64_t));
-    free(context);
     free(entry);
 }
 
 void delete_allocate_value(hash_map_entry_t* entry) {
-    shm_allocate_value_t* value = (shm_allocate_value_t*)entry->value;
-    free_ipc_mem(&value->ipc_handle, value->value);
-    free(value);
+    shm_keynode_holder_t* value = (shm_keynode_holder_t*)entry;
+    if (value->node != NULL) {
+        priskv_set_key_failed(value->node);
+    }
     free(entry);
 }
 void delete_pinned_value(hash_map_entry_t* entry) {
-    shm_pinned_value_t* value = (shm_pinned_value_t*)entry->value;
+    shm_keynode_holder_t* value = (shm_keynode_holder_t*)entry;
     priskv_get_key_end(value->node);
-    free(value);
     free(entry);
 }
 
@@ -247,7 +230,6 @@ session_context_t* session_context_map_get(cuda_ipc_session_t* session) {
     hash_map_find(session_context_map, (uint8_t*)&session->id, sizeof(uint64_t), (hash_map_entry_t**)&context);
     if (context == NULL) {
         context = malloc(sizeof(session_context_t));
-        context->entry.value = context;
         context->id = session->id;
         context->entry.key = &context->id;
         context->entry.keylen = sizeof(uint64_t);
@@ -259,49 +241,54 @@ session_context_t* session_context_map_get(cuda_ipc_session_t* session) {
 }
 
 
-int shm_put_key_allocate(int put_key_allocate(uint16_t keylen, uint32_t valuelen,
-                         shm_put_key_allocate_result* result)) {
-    shm_allocate_value_t* value = malloc(sizeof(shm_allocate_value_t));
+int shm_set_key(cuda_ipc_session_t* session, uint8_t *key,uint16_t keylen, uint32_t valuelen,
+                         shm_set_key_result* result) {
+    void* node;
+    uint8_t* value_ptr = NULL;
+    int ret = priskv_set_key(priskv_ptr, key, keylen, &value_ptr, valuelen, PRISKV_KEY_MAX_TIMEOUT, &node);
+    if (ret != 0) {
+        return ret;
+    }
+    shm_keynode_holder_t* value = malloc(sizeof(shm_keynode_holder_t));
     value->entry.value = value;
     value->entry.key = (uint8_t*)&value->entry.value;
     value->entry.keylen = sizeof(value->entry.value);
-    value->session_id = token;
-    value->node = NULL;
-    value->value = NULL;
-    value->valuelen = valuelen;
-    hash_map_insert(session_context_map_get(handle)->shm_allocate_value_map, (hash_map_entry_t*)value);
+    value->session_id = session->id;
+    value->node = node;
+    hash_map_insert(session_context_map_get(session)->shm_allocate_value_map, (hash_map_entry_t*)value);
     result->handle = value;
+    result->value_off = priskv_pointer_to_value(priskv_ptr, value_ptr);
+    result->ipc_handle = get_ipc_handle();
     return 0;
 }
-int shm_put_key(void* handle, uint8_t *key, uint16_t keylen, uint8_t *value,
-            uint32_t valuelen, uint64_t token) {
-
+int shm_set_key_end(cuda_ipc_session_t* session, void* handle) {
+    shm_keynode_holder_t* value = (shm_keynode_holder_t*)handle;
+    priskv_set_key_end(value->node);
+    value->node = NULL;
+    hash_map_delete(session_context_map_get(session)->shm_allocate_value_map, value->entry.key, value->entry.keylen);
 }
-int shm_put_key_failed(void* handle) {
 
-}
-
-int shm_get_key(uint8_t *key, uint16_t keylen, shm_get_key_result* result) {
+int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result* result) {
     void* node;
-    shm_pinned_value_t* pinned_value = NULL;
+    shm_keynode_holder_t* value = NULL;
     int ret = priskv_get_key(priskv_ptr, key, keylen, &result->value, &result->valuelen, &node);
     if (ret != 0) {
         return ret;
     }
-    pinned_value = malloc(sizeof(shm_pinned_value_t));
-    pinned_value->entry.key = (uint8_t*)&pinned_value->value;
-    pinned_value->entry.keylen = sizeof(pinned_value->value);
-    pinned_value->entry.value = pinned_value;
-    pinned_value->session_id = token;
-    pinned_value->node = node;
-    pinned_value->ipc_handle = handle;
-    pinned_value->value = result->value;
-    pinned_value->valuelen = result->valuelen;
-    hash_map_insert(session_context_map_get(handle)->shm_pinned_value_map, (hash_map_entry_t*)pinned_value);
-    result->handle = pinned_value;
+    value = malloc(sizeof(shm_keynode_holder_t));
+    value->entry.key = (uint8_t*)&value->value;
+    value->entry.keylen = sizeof(value->value);
+    value->entry.value = value;
+    value->session_id = session->id;
+    value->node = node;
+    hash_map_insert(session_context_map_get(session)->shm_pinned_value_map, (hash_map_entry_t*)value);
+    result->handle = value;
+    result->value_off = priskv_pointer_to_value(priskv_ptr, result->value);
+    result->valuelen = value->valuelen;
+    result->ipc_handle = get_ipc_handle();
     return 0;
 }
-int shm_get_key_end(void* handle) {
+int shm_get_key_end(cuda_ipc_session_t* session, void* handle) {
     shm_pinned_value_t* pinned_value = (shm_pinned_value_t*)handle;
-    hash_map_delete(session_context_map_get(pinned_value->ipc_handle)->shm_pinned_value_map, pinned_value->entry.key, pinned_value->entry.keylen);
+    hash_map_delete(session_context_map_get(session)->shm_pinned_value_map, pinned_value->entry.key, pinned_value->entry.keylen);
 }

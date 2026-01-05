@@ -45,11 +45,13 @@ typedef struct priskv_transport_conn priskv_transport_conn;
 #define PRISKV_KV_DEFAULT_EXPIRE_ROUTINE_INTERVAL 600
 
 void *priskv_new_kv(uint8_t *key_base, uint8_t *value_base, uint32_t max_keys,
-                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks, cuda_ipc_handle_t* ipc_handle);
+                  uint16_t max_key_length, uint32_t value_block_size, uint64_t value_blocks);
 
 void priskv_destroy_kv(void *kv);
 
 int priskv_recover(void *kv);
+
+uint64_t priskv_pointer_to_value(priskv_kv *kv, uint8_t *val);
 
 void *priskv_get_value_base(void *kv);
 
@@ -68,6 +70,7 @@ void priskv_get_key_end(void *arg);
 int priskv_set_key(void *_kv, uint8_t *key, uint16_t keylen, uint8_t **val, uint32_t valuelen,
                  uint64_t timeout, void **_keynode);
 void priskv_set_key_end(void *arg);
+void priskv_set_key_failed(void *arg);
 
 int priskv_delete_key(void *kv, uint8_t *key, uint16_t keylen);
 
