@@ -35,18 +35,21 @@ extern "C"
 
 #include <stdint.h>
 
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdio.h>
+
 typedef struct cuda_ipc_session {
     uint64_t id;
 } cuda_ipc_session_t;
 
-typedef struct cuda_ipc_handle {
-    uint64_t id;
-    void* addr;
+typedef struct shm_handle {
+    uint8_t name[NAME_MAX];
+    uint8_t* addr;
     uint64_t size;
-} cuda_ipc_handle_t;
-
-int shm_ipc_allocate(cuda_ipc_handle_t** ipc_handle, void** ptr, uint64_t size);
-void shm_ipc_free(cuda_ipc_handle_t** ipc_handle, void* ptr);
+} shm_handle_t;
 
 // ipc:
 

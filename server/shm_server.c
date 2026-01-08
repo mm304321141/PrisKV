@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <endian.h>
 
 #include "shm.h"
 #include "kv.h"
@@ -54,49 +55,56 @@ typedef struct hash_map {
 
 hash_map_t* hash_map_create(uint64_t bucket_num, void (*delete_entry)(hash_map_entry_t* entry)) {
     hash_map_t* map = malloc(sizeof(hash_map_t));
+    if (!map) return NULL;
     map->delete_entry = delete_entry;
     map->bucket_num = bucket_num;
     map->buckets = calloc(map->bucket_num, sizeof(hash_map_bucket_t));
+    if (!map->buckets) {
+        free(map);
+        return NULL;
+    }
     for (uint64_t i = 0; i < map->bucket_num; i++) {
         map->buckets[i].next = NULL;
         pthread_spin_init(&map->buckets[i].lock, 0);
     }
     return map;
 }
-void* hash_map_destroy(void* map) {
-    hash_map_t* map = (hash_map_t*)map;
+
+void hash_map_destroy(hash_map_t* map) {
     for (uint64_t i = 0; i < map->bucket_num; i++) {
         pthread_spin_lock(&map->buckets[i].lock);
         hash_map_entry_t* bucket = map->buckets[i].next;
         while (bucket != NULL) {
-            hash_map_entry_t* next = (hash_map_entry_t*)bucket->next;
+            hash_map_entry_t* next = bucket->next;
             map->delete_entry(bucket);
             bucket = next;
         }
         pthread_spin_unlock(&map->buckets[i].lock);
+        pthread_spin_destroy(&map->buckets[i].lock);
     }
     free(map->buckets);
     free(map);
 }
-int hash_map_insert(void* map, hash_map_entry_t* entry) {
-    hash_map_t* map = (hash_map_t*)map;
+
+int hash_map_insert(hash_map_t* map, hash_map_entry_t* entry) {
     uint32_t hash = priskv_crc32(entry->key, entry->keylen);
     uint64_t index = hash % map->bucket_num;
     pthread_spin_lock(&map->buckets[index].lock);
     hash_map_entry_t* bucket = map->buckets[index].next;
     while (bucket != NULL) {
         if (bucket->keylen == entry->keylen && memcmp(bucket->key, entry->key, entry->keylen) == 0) {
+            pthread_spin_unlock(&map->buckets[index].lock);
             return -1;
         }
-        bucket = (hash_map_entry_t*)bucket->next;
+        bucket = bucket->next;
     }
     entry->next = map->buckets[index].next;
     map->buckets[index].next = entry;
     pthread_spin_unlock(&map->buckets[index].lock);
     return 0;
 }
-int hash_map_find(void* map, uint8_t* key, uint16_t keylen, hash_map_entry_t** entry) {
-    hash_map_t* map = (hash_map_t*)map;
+
+int hash_map_find(hash_map_t* map, uint8_t* key, uint16_t keylen, hash_map_entry_t** entry) {
     uint32_t hash = priskv_crc32(key, keylen);
     uint64_t index = hash % map->bucket_num;
     pthread_spin_lock(&map->buckets[index].lock);
@@ -107,12 +115,13 @@ int hash_map_find(void* map, uint8_t* key, uint16_t keylen, hash_map_entry_t** e
             pthread_spin_unlock(&map->buckets[index].lock);
             return 0;
         }
-        bucket = (hash_map_entry_t*)bucket->next;
+        bucket = bucket->next;
     }
+    pthread_spin_unlock(&map->buckets[index].lock);
     return -1;
 }
-int hash_map_delete(void* map, uint8_t* key, uint16_t keylen) {
-    hash_map_t* map = (hash_map_t*)map;
+
+int hash_map_delete(hash_map_t* map, uint8_t* key, uint16_t keylen) {
     uint32_t hash = priskv_crc32(key, keylen);
     uint64_t index = hash % map->bucket_num;
     pthread_spin_lock(&map->buckets[index].lock);
@@ -126,13 +135,11 @@ int hash_map_delete(void* map, uint8_t* key, uint16_t keylen) {
             return 0;
         }
         prev = &curr->next;
-        curr = (hash_map_entry_t*)curr->next;
+        curr = curr->next;
     }
     pthread_spin_unlock(&map->buckets[index].lock);
     return -1;
 }
-
-
 
 typedef struct shm_keynode_holder {
     hash_map_entry_t entry;
@@ -149,8 +156,8 @@ typedef struct session_context {
 
 void delete_session_context(hash_map_entry_t* entry) {
     session_context_t* context = (session_context_t*)entry;
-    hash_map_delete(context->shm_allocate_value_map, (uint8_t*)&context->id, sizeof(uint64_t));
-    hash_map_delete(context->shm_pinned_value_map, (uint8_t*)&context->id, sizeof(uint64_t));
+    hash_map_destroy(context->shm_allocate_value_map);
+    hash_map_destroy(context->shm_pinned_value_map);
     free(entry);
 }
 
@@ -161,25 +168,24 @@ void delete_allocate_value(hash_map_entry_t* entry) {
     }
     free(entry);
 }
+
 void delete_pinned_value(hash_map_entry_t* entry) {
     shm_keynode_holder_t* value = (shm_keynode_holder_t*)entry;
     priskv_get_key_end(value->node);
     free(entry);
 }
 
-
-
-void* session_context_map = NULL;
+hash_map_t* session_context_map = NULL;
 void* priskv_ptr = NULL;
 
 #define READ_UINT(width) \
-bool shm_read_uint##width(uint8_t** msg, uint##width* value, uint8_t* end) {\
-    if (*msg + sizeof(uint##width) > end) {\
+bool shm_read_uint##width(uint8_t** msg, uint##width##_t* value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width##_t) > end) {\
         return false;\
     }\
-    memcpy(value, *msg, sizeof(uint##width));\
+    memcpy(value, *msg, sizeof(uint##width##_t));\
     *value = be##width##toh(*value);\
-    *msg += sizeof(uint##width);\
+    *msg += sizeof(uint##width##_t);\
     return true;\
 }
 
@@ -187,15 +193,14 @@ READ_UINT(16)
 READ_UINT(32)
 READ_UINT(64)
 
-
 #define WRITE_UINT(width) \
-bool shm_write_uint##width(uint8_t** msg, uint##width value, uint8_t* end) {\
-    if (*msg + sizeof(uint##width) > end) {\
+bool shm_write_uint##width(uint8_t** msg, uint##width##_t value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width##_t) > end) {\
         return false;\
     }\
     value = htobe##width(value);\
-    memcpy(*msg, &value, sizeof(uint##width));\
-    *msg += sizeof(uint##width);\
+    memcpy(*msg, &value, sizeof(uint##width##_t));\
+    *msg += sizeof(uint##width##_t);\
     return true;\
 }
 
@@ -219,16 +224,16 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
     uint8_t* msg_end = msg + msglen;
     int ret;
     switch (msg_id) {
-        case SHM_MSG_ID_SET_KEY:
+        case SHM_MSG_REQ_SET_KEY:
         {
             uint64_t cb, ctx;
             uint8_t *key;
             uint16_t keylen;
             uint32_t valuelen;
-            shm_set_key_result result;
+            shm_set_key_result_t result;
             uint8_t resp_buf[64];
             uint8_t* resp = resp_buf;
-            uint8_t* resp_end = resp_buf + sizeof(uint64_t);
+            uint8_t* resp_end = resp_buf + sizeof(resp_buf);
 
             if (!shm_read_uint64(&msg, &cb, msg_end)) {
                goto on_err;
@@ -242,7 +247,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_read_uint32(&msg, &valuelen, msg_end)) {
                goto on_err;
             }
-            if (keylen + valuelen > msglen - (msg - msg_end)) {
+            if ((size_t)(msg_end - msg) < keylen + valuelen) {
                goto on_err;
             }
             key = msg;
@@ -285,10 +290,10 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             uint64_t cb, ctx;
             uint8_t *key;
             uint16_t keylen;
-            shm_get_key_result result;
+            shm_get_key_result_t result;
             uint8_t resp_buf[64];
             uint8_t* resp = resp_buf;
-            uint8_t* resp_end = resp_buf + sizeof(uint64_t);
+            uint8_t* resp_end = resp_buf + sizeof(resp_buf);
 
             if (!shm_read_uint64(&msg, &cb, msg_end)) {
                goto on_err;
@@ -299,7 +304,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_read_uint16(&msg, &keylen, msg_end)) {
                goto on_err;
             }
-            if (keylen > msglen - (msg - msg_end)) {
+            if ((size_t)(msg_end - msg) < keylen) {
                goto on_err;
             }
             key = msg;
@@ -354,31 +359,40 @@ void shm_init() {
 }
 
 void shm_destroy() {
-    hash_map_destroy(session_context_map);
-    session_context_map = NULL;
-    priskv_destroy_kv(priskv_ptr);
-    priskv_ptr = NULL;
+    if (session_context_map) {
+        hash_map_destroy(session_context_map);
+        session_context_map = NULL;
+    }
+    if (priskv_ptr) {
+        priskv_destroy_kv(priskv_ptr);
+        priskv_ptr = NULL;
+    }
 }
 
-// hash_map<cuda_ipc_session_t*, session_context_t> session_context_map;
 session_context_t* session_context_map_get(cuda_ipc_session_t* session) {
     session_context_t* context = NULL;
     hash_map_find(session_context_map, (uint8_t*)&session->id, sizeof(uint64_t), (hash_map_entry_t**)&context);
     if (context == NULL) {
         context = malloc(sizeof(session_context_t));
+        if (!context) return NULL;
         context->id = session->id;
         context->entry.key = &context->id;
         context->entry.keylen = sizeof(uint64_t);
         context->shm_allocate_value_map = hash_map_create(1024, delete_allocate_value);
         context->shm_pinned_value_map = hash_map_create(1024, delete_pinned_value);
-        hash_map_insert(session_context_map, (hash_map_entry_t*)context);
+        if (!context->shm_allocate_value_map || !context->shm_pinned_value_map ||
+            hash_map_insert(session_context_map, (hash_map_entry_t*)context) != 0) {
+            if (context->shm_allocate_value_map) hash_map_destroy(context->shm_allocate_value_map);
+            if (context->shm_pinned_value_map) hash_map_destroy(context->shm_pinned_value_map);
+            free(context);
+            return NULL;
+        }
     }
     return context;
 }
 
-
-int shm_set_key(cuda_ipc_session_t* session, uint8_t *key,uint16_t keylen, uint32_t valuelen,
-                         shm_set_key_result* result) {
+int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint32_t valuelen,
+                         shm_set_key_result_t* result) {
     void* node;
     uint8_t* value_ptr = NULL;
     int ret = priskv_set_key(priskv_ptr, key, keylen, &value_ptr, valuelen, PRISKV_KEY_MAX_TIMEOUT, &node);
@@ -386,45 +400,84 @@ int shm_set_key(cuda_ipc_session_t* session, uint8_t *key,uint16_t keylen, uint3
         return ret;
     }
     shm_keynode_holder_t* value = malloc(sizeof(shm_keynode_holder_t));
-    value->entry.value = value;
-    value->entry.key = (uint8_t*)&value->entry.value;
-    value->entry.keylen = sizeof(value->entry.value);
+    if (!value) {
+        priskv_set_key_failed(node);
+        return -1;
+    }
+    value->entry.key = &value->node;
+    value->entry.keylen = sizeof(value->node);
     value->session_id = session->id;
     value->node = node;
-    hash_map_insert(session_context_map_get(session)->shm_allocate_value_map, (hash_map_entry_t*)value);
+
+    session_context_t* context = session_context_map_get(session);
+    if (!context) {
+        free(value);
+        priskv_set_key_failed(node);
+        return -1;
+    }
+
+    hash_map_insert(context->shm_allocate_value_map, (hash_map_entry_t*)value);
     result->handle = value;
     result->value_off = priskv_pointer_to_value(priskv_ptr, value_ptr);
     result->ipc_handle = get_ipc_handle();
     return 0;
 }
+
 int shm_set_key_end(cuda_ipc_session_t* session, void* handle) {
     shm_keynode_holder_t* value = (shm_keynode_holder_t*)handle;
     priskv_set_key_end(value->node);
     value->node = NULL;
-    hash_map_delete(session_context_map_get(session)->shm_allocate_value_map, value->entry.key, value->entry.keylen);
+
+    session_context_t* context = session_context_map_get(session);
+    if (!context) {
+        return -1;
+    }
+
+    hash_map_delete(context->shm_allocate_value_map, value->entry.key, value->entry.keylen);
+    return 0;
 }
 
-int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result* result) {
+int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_result_t* result) {
     void* node;
-    shm_keynode_holder_t* value = NULL;
-    int ret = priskv_get_key(priskv_ptr, key, keylen, &result->value, &result->valuelen, &node);
+    uint8_t* value_ptr;
+    uint32_t valuelen;
+    int ret = priskv_get_key(priskv_ptr, key, keylen, &value_ptr, &valuelen, &node);
     if (ret != 0) {
         return ret;
     }
-    value = malloc(sizeof(shm_keynode_holder_t));
-    value->entry.key = (uint8_t*)&value->value;
-    value->entry.keylen = sizeof(value->value);
-    value->entry.value = value;
+    shm_keynode_holder_t* value = malloc(sizeof(shm_keynode_holder_t));
+    if (!value) {
+        priskv_get_key_end(node);
+        return -1;
+    }
+    value->entry.key = &value->node;
+    value->entry.keylen = sizeof(value->node);
     value->session_id = session->id;
     value->node = node;
-    hash_map_insert(session_context_map_get(session)->shm_pinned_value_map, (hash_map_entry_t*)value);
+
+    session_context_t* context = session_context_map_get(session);
+    if (!context) {
+        free(value);
+        priskv_get_key_end(node);
+        return -1;
+    }
+
+    hash_map_insert(context->shm_pinned_value_map, (hash_map_entry_t*)value);
     result->handle = value;
-    result->value_off = priskv_pointer_to_value(priskv_ptr, result->value);
-    result->valuelen = value->valuelen;
+    result->value_off = priskv_pointer_to_value(priskv_ptr, value_ptr);
+    result->valuelen = valuelen;
     result->ipc_handle = get_ipc_handle();
     return 0;
 }
+
 int shm_get_key_end(cuda_ipc_session_t* session, void* handle) {
-    shm_pinned_value_t* pinned_value = (shm_pinned_value_t*)handle;
-    hash_map_delete(session_context_map_get(session)->shm_pinned_value_map, pinned_value->entry.key, pinned_value->entry.keylen);
+    shm_keynode_holder_t* value = (shm_keynode_holder_t*)handle;
+
+    session_context_t* context = session_context_map_get(session);
+    if (!context) {
+        return -1;
+    }
+
+    hash_map_delete(context->shm_pinned_value_map, value->entry.key, value->entry.keylen);
+    return 0;
 }

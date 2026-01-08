@@ -22,21 +22,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <endian.h>
 
 #include "shm.h"
 #include "kv.h"
 
-
 // client:
 
 #define READ_UINT(width) \
-bool shm_read_uint##width(uint8_t** msg, uint##width* value, uint8_t* end) {\
-    if (*msg + sizeof(uint##width) > end) {\
+bool shm_read_uint##width(uint8_t** msg, uint##width##_t* value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width##_t) > end) {\
         return false;\
     }\
-    memcpy(value, *msg, sizeof(uint##width));\
+    memcpy(value, *msg, sizeof(uint##width##_t));\
     *value = be##width##toh(*value);\
-    *msg += sizeof(uint##width);\
+    *msg += sizeof(uint##width##_t);\
     return true;\
 }
 
@@ -44,15 +44,14 @@ READ_UINT(16)
 READ_UINT(32)
 READ_UINT(64)
 
-
 #define WRITE_UINT(width) \
-bool shm_write_uint##width(uint8_t** msg, uint##width value, uint8_t* end) {\
-    if (*msg + sizeof(uint##width) > end) {\
+bool shm_write_uint##width(uint8_t** msg, uint##width##_t value, uint8_t* end) {\
+    if (*msg + sizeof(uint##width##_t) > end) {\
         return false;\
     }\
     value = htobe##width(value);\
-    memcpy(*msg, &value, sizeof(uint##width));\
-    *msg += sizeof(uint##width);\
+    memcpy(*msg, &value, sizeof(uint##width##_t));\
+    *msg += sizeof(uint##width##_t);\
     return true;\
 }
 
@@ -74,17 +73,16 @@ void shm_send(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t
 
 void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen) {
     uint8_t* msg_end = msg + msglen;
-    int ret;
     switch (msg_id) {
         case SHM_MSG_RESP_SET_KEY:
         {
-            uint64_t cb, ctx;
-            shm_set_key_result result;
+            uint64_t cb_val, ctx_val;
+            shm_set_key_result_t result;
 
-            if (!shm_read_uint64(&msg, &cb, msg_end)) {
+            if (!shm_read_uint64(&msg, &cb_val, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &ctx, msg_end)) {
+            if (!shm_read_uint64(&msg, &ctx_val, msg_end)) {
                goto on_err;
             }
             if (!shm_read_uint64(&msg, (uint64_t*)&result.handle, msg_end)) {
@@ -97,19 +95,19 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
                goto on_err;
             }
             // TODO: restore result.ipc_handle
-            shm_set_key_cb_t cb = (shm_set_key_cb_t)cb;
-            cb((void*)ctx, session, &result);
+            shm_set_key_cb_t callback = (shm_set_key_cb_t)(void*)cb_val;
+            callback((void*)ctx_val, session, &result);
         }
         break;
     case SHM_MSG_RESP_GET_KEY:
         {
-            uint64_t cb, ctx;
-            shm_get_key_result result;
+            uint64_t cb_val, ctx_val;
+            shm_get_key_result_t result;
 
-            if (!shm_read_uint64(&msg, &cb, msg_end)) {
+            if (!shm_read_uint64(&msg, &cb_val, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &ctx, msg_end)) {
+            if (!shm_read_uint64(&msg, &ctx_val, msg_end)) {
                goto on_err;
             }
             if (!shm_read_uint64(&msg, (uint64_t*)&result.handle, msg_end)) {
@@ -125,8 +123,8 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
                goto on_err;
             }
             // TODO: restore result.ipc_handle
-            shm_get_key_cb_t cb = (shm_set_key_cb_t)cb;
-            cb((void*)ctx, session, &result);
+            shm_get_key_cb_t callback = (shm_get_key_cb_t)(void*)cb_val;
+            callback((void*)ctx_val, session, &result);
         }
         break;
     default:
@@ -139,12 +137,11 @@ on_err:
 
 int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint32_t valuelen,
                         shm_set_key_cb_t cb, void* ctx) {
-
     uint8_t req_buf[128];
     uint8_t* req_malloc = NULL;
     uint8_t* req_begin = req_buf;
     uint8_t* req = req_buf;
-    uint8_t* req_end = req_buf + sizeof(uint64_t);
+    uint8_t* req_end = req_buf + sizeof(req_buf);
     if (keylen + 64 > sizeof(req_buf)) {
         req_malloc = malloc(keylen + 64);
         req_begin = req_malloc;
@@ -152,9 +149,9 @@ int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint
             goto on_err;
         }
         req = req_malloc;
-        req_end = req + keylen + valuelen + 64;
+        req_end = req + keylen + 64;
     }
-    if (!shm_write_uint64(&req, (uint64_t)cb, req_end)) {
+    if (!shm_write_uint64(&req, (uint64_t)(void*)cb, req_end)) {
         goto on_err;
     }
     if (!shm_write_uint64(&req, (uint64_t)ctx, req_end)) {
@@ -168,7 +165,10 @@ int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint
     }
     memcpy(req, key, keylen);
     req += keylen;
-    shm_send(session, SHM_MSG_RESP_SET_KEY, req_begin, req - req_begin);
+    shm_send(session, SHM_MSG_REQ_SET_KEY, req_begin, req - req_begin);
+    if (req_malloc) {
+        free(req_malloc);
+    }
     return 0;
 on_err:
     if (req_malloc) {
@@ -178,30 +178,22 @@ on_err:
 }
 
 int shm_set_key_end(cuda_ipc_session_t* session, void* handle) {
-
     uint8_t req_buf[64];
     uint8_t* req = req_buf;
-    uint8_t* req_end = req_buf + sizeof(uint64_t);
+    uint8_t* req_end = req_buf + sizeof(req_buf);
     if (!shm_write_uint64(&req, (uint64_t)handle, req_end)) {
-        goto on_err;
+        return -1;
     }
-    shm_send(session, SHM_MSG_RESP_SET_KEY_END, req_buf, req - req_buf);
+    shm_send(session, SHM_MSG_REQ_SET_KEY_END, req_buf, req - req_buf);
     return 0;
-    on_err:
-        if (req_malloc) {
-            free(req_malloc);
-        }
-    return -1;
 }
 
-
 int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_get_key_cb_t cb, void* ctx) {
-
     uint8_t req_buf[128];
     uint8_t* req_malloc = NULL;
     uint8_t* req_begin = req_buf;
     uint8_t* req = req_buf;
-    uint8_t* req_end = req_buf + sizeof(uint64_t);
+    uint8_t* req_end = req_buf + sizeof(req_buf);
     if (keylen + 64 > sizeof(req_buf)) {
         req_malloc = malloc(keylen + 64);
         req_begin = req_malloc;
@@ -209,9 +201,9 @@ int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_
             goto on_err;
         }
         req = req_malloc;
-        req_end = req + keylen + valuelen + 64;
+        req_end = req + keylen + 64;
     }
-    if (!shm_write_uint64(&req, (uint64_t)cb, req_end)) {
+    if (!shm_write_uint64(&req, (uint64_t)(void*)cb, req_end)) {
         goto on_err;
     }
     if (!shm_write_uint64(&req, (uint64_t)ctx, req_end)) {
@@ -222,28 +214,25 @@ int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_
     }
     memcpy(req, key, keylen);
     req += keylen;
-    shm_send(session, SHM_MSG_RESP_GET_KEY, req_begin, req - req_begin);
+    shm_send(session, SHM_MSG_REQ_GET_KEY, req_begin, req - req_begin);
+    if (req_malloc) {
+        free(req_malloc);
+    }
     return 0;
 on_err:
-        if (req_malloc) {
-            free(req_malloc);
-        }
+    if (req_malloc) {
+        free(req_malloc);
+    }
     return -1;
 }
-int shm_get_key_end(cuda_ipc_session_t* session, void* handle) {
 
+int shm_get_key_end(cuda_ipc_session_t* session, void* handle) {
     uint8_t req_buf[64];
     uint8_t* req = req_buf;
-    uint8_t* req_end = req_buf + sizeof(uint64_t);
+    uint8_t* req_end = req_buf + sizeof(req_buf);
     if (!shm_write_uint64(&req, (uint64_t)handle, req_end)) {
-        goto on_err;
+        return -1;
     }
-    shm_send(session, SHM_MSG_RESP_GET_KEY_END, req_buf, req - req_buf);
+    shm_send(session, SHM_MSG_REQ_GET_KEY_END, req_buf, req - req_buf);
     return 0;
-    on_err:
-        if (req_malloc) {
-            free(req_malloc);
-        }
-    return -1;
 }
-
