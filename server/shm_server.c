@@ -79,6 +79,26 @@ void hash_map_destroy(hash_map_t* map) {
     free(map);
 }
 
+void hash_map_filter(hash_map_t* map, bool (*callback)(hash_map_entry_t* entry, void* ctx), void* ctx) {
+    for (uint64_t i = 0; i < map->bucket_num; i++) {
+        pthread_spin_lock(&map->buckets[i].lock);
+        hash_map_entry_t** prev = &map->buckets[i].next;
+        hash_map_entry_t* curr = *prev;
+        while (curr != NULL) {
+            bool delete = callback(curr, ctx);
+            if (delete) {
+                *prev = curr->next;
+                map->delete_entry(curr);
+                curr = *prev;
+            } else {
+                prev = &curr->next;
+                curr = curr->next;
+            }
+        }
+        pthread_spin_unlock(&map->buckets[i].lock);
+    }
+}
+
 int hash_map_insert(hash_map_t* map, hash_map_entry_t* entry) {
     uint32_t hash = priskv_crc32(entry->key, entry->keylen);
     uint64_t index = hash % map->bucket_num;
@@ -138,21 +158,11 @@ typedef struct shm_keynode_holder {
     hash_map_entry_t entry;
     uint64_t session_id;
     priskv_key* node;
+    void* self;
 } shm_keynode_holder_t;
 
-typedef struct session_context {
-    hash_map_entry_t entry;
-    uint64_t id;
-    hash_map_t* shm_allocate_value_map;
-    hash_map_t* shm_pinned_value_map;
-} session_context_t;
-
-void delete_session_context(hash_map_entry_t* entry) {
-    session_context_t* context = (session_context_t*)entry;
-    hash_map_destroy(context->shm_allocate_value_map);
-    hash_map_destroy(context->shm_pinned_value_map);
-    free(entry);
-}
+hash_map_t* global_allocate_value_map = NULL;
+hash_map_t* global_pinned_value_map = NULL;
 
 void delete_allocate_value(hash_map_entry_t* entry) {
     shm_keynode_holder_t* value = (shm_keynode_holder_t*)entry;
@@ -168,7 +178,6 @@ void delete_pinned_value(hash_map_entry_t* entry) {
     free(entry);
 }
 
-hash_map_t* session_context_map = NULL;
 void* priskv_ptr = NULL;
 int shm_fd = -1;
 void* key_base = NULL;
@@ -209,8 +218,26 @@ void shm_on_connect(cuda_ipc_session_t* session) {
     // do nothing
 }
 
+static bool cleanup_allocate_by_session(hash_map_entry_t* entry, void* ctx) {
+    shm_keynode_holder_t* holder = (shm_keynode_holder_t*)entry;
+    uint64_t session_id = *(uint64_t*)ctx;
+    return holder->session_id == session_id;
+}
+
+static bool cleanup_pinned_by_session(hash_map_entry_t* entry, void* ctx) {
+    shm_keynode_holder_t* holder = (shm_keynode_holder_t*)entry;
+    uint64_t session_id = *(uint64_t*)ctx;
+    return holder->session_id == session_id;
+}
+
 void shm_on_disconnect(cuda_ipc_session_t* session) {
-    hash_map_delete(session_context_map, (uint8_t*)&session->id, sizeof(uint64_t));
+    uint64_t session_id = session->id;
+    if (global_allocate_value_map) {
+        hash_map_filter(global_allocate_value_map, cleanup_allocate_by_session, &session_id);
+    }
+    if (global_pinned_value_map) {
+        hash_map_filter(global_pinned_value_map, cleanup_pinned_by_session, &session_id);
+    }
 }
 
 void shm_send(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, size_t msglen) {
@@ -367,9 +394,11 @@ static char* shm_name() {
 
 void shm_init(uint32_t max_keys, uint16_t max_key_length,
               uint32_t value_block_size, uint64_t value_blocks) {
-    session_context_map = hash_map_create(64, delete_session_context);
-    if (!session_context_map) {
-        fprintf(stderr, "Failed to create session context map\n");
+
+    global_allocate_value_map = hash_map_create(1024, delete_allocate_value);
+    global_pinned_value_map = hash_map_create(1024, delete_pinned_value);
+    if (!global_allocate_value_map || !global_pinned_value_map) {
+        fprintf(stderr, "Failed to create global hash maps\n");
         exit(EXIT_FAILURE);
     }
 
@@ -419,9 +448,13 @@ char* shm_get_priskv() {
 }
 
 void shm_destroy() {
-    if (session_context_map) {
-        hash_map_destroy(session_context_map);
-        session_context_map = NULL;
+    if (global_allocate_value_map) {
+        hash_map_destroy(global_allocate_value_map);
+        global_allocate_value_map = NULL;
+    }
+    if (global_pinned_value_map) {
+        hash_map_destroy(global_pinned_value_map);
+        global_pinned_value_map = NULL;
     }
     if (priskv_ptr) {
         priskv_destroy_kv(priskv_ptr);
@@ -442,28 +475,6 @@ void shm_destroy() {
     }
 }
 
-session_context_t* session_context_map_get(cuda_ipc_session_t* session) {
-    session_context_t* context = NULL;
-    hash_map_find(session_context_map, (uint8_t*)&session->id, sizeof(uint64_t), (hash_map_entry_t**)&context);
-    if (context == NULL) {
-        context = malloc(sizeof(session_context_t));
-        if (!context) return NULL;
-        context->id = session->id;
-        context->entry.key = &context->id;
-        context->entry.keylen = sizeof(uint64_t);
-        context->shm_allocate_value_map = hash_map_create(1024, delete_allocate_value);
-        context->shm_pinned_value_map = hash_map_create(1024, delete_pinned_value);
-        if (!context->shm_allocate_value_map || !context->shm_pinned_value_map ||
-            hash_map_insert(session_context_map, (hash_map_entry_t*)context) != 0) {
-            if (context->shm_allocate_value_map) hash_map_destroy(context->shm_allocate_value_map);
-            if (context->shm_pinned_value_map) hash_map_destroy(context->shm_pinned_value_map);
-            free(context);
-            return NULL;
-        }
-    }
-    return context;
-}
-
 int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint32_t valuelen,
                          shm_set_key_result_t* result) {
     void* node;
@@ -477,19 +488,18 @@ int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint
         priskv_set_key_failed(node);
         return -1;
     }
-    value->entry.key = &value->node;
-    value->entry.keylen = sizeof(value->node);
     value->session_id = session->id;
     value->node = node;
+    value->self = value;
 
-    session_context_t* context = session_context_map_get(session);
-    if (!context) {
+    value->entry.key = &value->self;
+    value->entry.keylen = sizeof(value->self);
+
+    if (hash_map_insert(global_allocate_value_map, (hash_map_entry_t*)value) != 0) {
         free(value);
         priskv_set_key_failed(node);
         return -1;
     }
-
-    hash_map_insert(context->shm_allocate_value_map, (hash_map_entry_t*)value);
     result->handle = value;
     result->value = value_ptr;
     return 0;
@@ -499,13 +509,7 @@ int shm_set_key_end(cuda_ipc_session_t* session, void* handle) {
     shm_keynode_holder_t* value = (shm_keynode_holder_t*)handle;
     priskv_set_key_end(value->node);
     value->node = NULL;
-
-    session_context_t* context = session_context_map_get(session);
-    if (!context) {
-        return -1;
-    }
-
-    hash_map_delete(context->shm_allocate_value_map, value->entry.key, value->entry.keylen);
+    hash_map_delete(global_allocate_value_map, value->entry.key, value->entry.keylen);
     return 0;
 }
 
@@ -522,19 +526,18 @@ int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_
         priskv_get_key_end(node);
         return -1;
     }
-    value->entry.key = &value->node;
-    value->entry.keylen = sizeof(value->node);
     value->session_id = session->id;
     value->node = node;
+    value->self = value;
 
-    session_context_t* context = session_context_map_get(session);
-    if (!context) {
+    value->entry.key = &value->self;
+    value->entry.keylen = sizeof(value->self);
+
+    if (hash_map_insert(global_pinned_value_map, (hash_map_entry_t*)value) != 0) {
         free(value);
         priskv_get_key_end(node);
         return -1;
     }
-
-    hash_map_insert(context->shm_pinned_value_map, (hash_map_entry_t*)value);
     result->handle = value;
     result->value = value_ptr;
     result->valuelen = valuelen;
@@ -543,12 +546,6 @@ int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_
 
 int shm_get_key_end(cuda_ipc_session_t* session, void* handle) {
     shm_keynode_holder_t* value = (shm_keynode_holder_t*)handle;
-
-    session_context_t* context = session_context_map_get(session);
-    if (!context) {
-        return -1;
-    }
-
-    hash_map_delete(context->shm_pinned_value_map, value->entry.key, value->entry.keylen);
+    hash_map_delete(global_pinned_value_map, value->entry.key, value->entry.keylen);
     return 0;
 }
