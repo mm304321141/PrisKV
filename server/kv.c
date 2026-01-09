@@ -257,7 +257,7 @@ static uint8_t *priskv_value_to_pointer(priskv_kv *kv, priskv_key *keynode)
     return kv->value_base + keynode->value_off;
 }
 
-uint64_t priskv_pointer_to_value(priskv_kv *kv, uint8_t *val)
+static uint64_t priskv_pointer_to_value(priskv_kv *kv, uint8_t *val)
 {
     return val - kv->value_base;
 }

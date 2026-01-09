@@ -59,8 +59,30 @@ WRITE_UINT(16)
 WRITE_UINT(32)
 WRITE_UINT(64)
 
+int shm_fd = -1;
+size_t shm_size = 0;
+void* shm_base = NULL;
+
+static void shm_client_open(const char* shm_name) {
+    // TODO: use cuda_ipc
+    shm_fd = shm_open(shm_name, O_RDWR, 0666);
+    if (shm_fd == -1) {
+        exit(EXIT_FAILURE);
+    }
+    struct stat sb;
+    int ret = fstat(shm_fd, &sb);
+    if (ret == -1) {
+        exit(EXIT_FAILURE);
+    }
+    shm_size = sb.st_size;
+    shm_base = mmap(NULL, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (shm_base == MAP_FAILED) {
+        exit(EXIT_FAILURE);
+    }
+}
+
 void shm_on_connect(cuda_ipc_session_t* session) {
-    // do nothing
+    shm_send(session, SHM_MSG_REQ_NAME, "", 0);
 }
 
 void shm_on_disconnect(cuda_ipc_session_t* session) {
@@ -77,6 +99,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
         case SHM_MSG_RESP_SET_KEY:
         {
             uint64_t cb_val, ctx_val;
+            uint64_t value_off;
             shm_set_key_result_t result;
 
             if (!shm_read_uint64(&msg, &cb_val, msg_end)) {
@@ -88,13 +111,10 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_read_uint64(&msg, (uint64_t*)&result.handle, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &result.value_off, msg_end)) {
+            if (!shm_read_uint64(&msg, &value_off, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &result.ipc_handle.id, msg_end)) {
-               goto on_err;
-            }
-            // TODO: restore result.ipc_handle
+            result.value = (uint8_t*)shm_base + value_off;
             shm_set_key_cb_t callback = (shm_set_key_cb_t)(void*)cb_val;
             callback((void*)ctx_val, session, &result);
         }
@@ -102,6 +122,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
     case SHM_MSG_RESP_GET_KEY:
         {
             uint64_t cb_val, ctx_val;
+            uint64_t value_off;
             shm_get_key_result_t result;
 
             if (!shm_read_uint64(&msg, &cb_val, msg_end)) {
@@ -113,18 +134,31 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_read_uint64(&msg, (uint64_t*)&result.handle, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &result.value_off, msg_end)) {
+            if (!shm_read_uint64(&msg, &value_off, msg_end)) {
                goto on_err;
             }
+            result.value = (uint8_t*)shm_base + value_off;
             if (!shm_read_uint32(&msg, &result.valuelen, msg_end)) {
                goto on_err;
             }
-            if (!shm_read_uint64(&msg, &result.ipc_handle.id, msg_end)) {
-               goto on_err;
-            }
-            // TODO: restore result.ipc_handle
             shm_get_key_cb_t callback = (shm_get_key_cb_t)(void*)cb_val;
             callback((void*)ctx_val, session, &result);
+        }
+        break;
+    case SHM_MSG_RESP_NAME:
+        {
+            uint16_t name_len;
+            if (!shm_read_uint16(&msg, &name_len, msg_end)) {
+                goto on_err;
+            }
+            if (msg + name_len > msg_end) {
+                goto on_err;
+            }
+            char name[name_len + 1];
+            memcpy(name, msg, name_len);
+            name[name_len] = '\0';
+            msg += name_len;
+            shm_client_open(name);
         }
         break;
     default:
@@ -132,7 +166,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
     }
     return;
 on_err:
-    // TODO: send error msg to client
+    // TODO: send error msg to server ?
 }
 
 int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint32_t valuelen,

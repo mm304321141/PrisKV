@@ -29,13 +29,6 @@
 
 // server:
 
-cuda_ipc_handle_t get_ipc_handle() {
-    // TODO
-    cuda_ipc_handle_t ipc_handle;
-    ipc_handle.id = 0;
-    return ipc_handle;
-}
-
 typedef struct hash_map_entry {
     void* next;
     void* key;
@@ -177,6 +170,10 @@ void delete_pinned_value(hash_map_entry_t* entry) {
 
 hash_map_t* session_context_map = NULL;
 void* priskv_ptr = NULL;
+int shm_fd = -1;
+void* key_base = NULL;
+void* shm_base = NULL;
+size_t shm_size = 0;
 
 #define READ_UINT(width) \
 bool shm_read_uint##width(uint8_t** msg, uint##width##_t* value, uint8_t* end) {\
@@ -264,10 +261,7 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_write_uint64(&resp, (uint64_t)result.handle, resp_end)) {
                 goto on_err;
             }
-            if (!shm_write_uint64(&resp, result.value_off, resp_end)) {
-                goto on_err;
-            }
-            if (!shm_write_uint64(&resp, result.ipc_handle.id, resp_end)) {
+            if (!shm_write_uint64(&resp, (uint64_t)(result.value - (uint8_t*)shm_base), resp_end)) {
                 goto on_err;
             }
             shm_send(session, SHM_MSG_RESP_SET_KEY, resp_buf, resp - resp_buf);
@@ -321,13 +315,10 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             if (!shm_write_uint64(&resp, (uint64_t)result.handle, resp_end)) {
                 goto on_err;
             }
-            if (!shm_write_uint64(&resp, result.value_off, resp_end)) {
+            if (!shm_write_uint64(&resp, (uint64_t)(result.value - (uint8_t*)shm_base), resp_end)) {
                 goto on_err;
             }
             if (!shm_write_uint32(&resp, result.valuelen, resp_end)) {
-                goto on_err;
-            }
-            if (!shm_write_uint64(&resp, result.ipc_handle.id, resp_end)) {
                 goto on_err;
             }
             shm_send(session, SHM_MSG_RESP_GET_KEY, resp_buf, resp - resp_buf);
@@ -345,6 +336,21 @@ void shm_on_recv(cuda_ipc_session_t* session, uint32_t msg_id, uint8_t* msg, siz
             }
         }
         break;
+    case SHM_MSG_REQ_NAME:
+        {
+            uint8_t resp_buf[NAME_MAX + 64];
+            uint8_t* resp = resp_buf;
+            uint8_t* resp_end = resp_buf + sizeof(resp_buf);
+            const char* name = shm_name();
+            size_t name_len = strlen(name);
+            if (!shm_write_uint16(&resp, name_len, resp_end)) {
+                goto on_err;
+            }
+            memcpy(resp, name, name_len);
+            resp += name_len;
+            shm_send(session, SHM_MSG_RESP_NAME, resp_buf, resp - resp_buf);
+        }
+            break;
     default:
         break;
     }
@@ -353,9 +359,63 @@ on_err:
     // TODO: send error msg to client
 }
 
-void shm_init() {
+static char* shm_name() {
+    static char shm_name[NAME_MAX + 1];
+    snprintf(shm_name, NAME_MAX, "/priskv_%d", getpid());
+    return shm_name;
+}
+
+void shm_init(uint32_t max_keys, uint16_t max_key_length,
+              uint32_t value_block_size, uint64_t value_blocks) {
     session_context_map = hash_map_create(64, delete_session_context);
-    priskv_ptr = NULL; // priskv_new_kv(...)
+    if (!session_context_map) {
+        fprintf(stderr, "Failed to create session context map\n");
+        exit(EXIT_FAILURE);
+    }
+
+    key_base = calloc(max_keys, priskv_mem_key_size(max_key_length));
+    if (!key_base) {
+        fprintf(stderr, "Failed to allocate key base\n");
+        exit(EXIT_FAILURE);
+    }
+
+    shm_size = priskv_buddy_mem_size(value_blocks, value_block_size);
+
+    // TODO: use cuda_ipc
+    const char* name = shm_name();
+    shm_fd = shm_open(name, O_CREAT | O_RDWR, 0666);
+    if (shm_fd == -1) {
+        fprintf(stderr, "shm_open failed: %s\n", strerror(errno));
+        free(key_base);
+        exit(EXIT_FAILURE);
+    }
+
+    if (ftruncate(shm_fd, shm_size) == -1) {
+        fprintf(stderr, "ftruncate failed: %s\n", strerror(errno));
+        close(shm_fd);
+        free(key_base);
+        exit(EXIT_FAILURE);
+    }
+
+    shm_base = mmap(NULL, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (shm_base == MAP_FAILED) {
+        fprintf(stderr, "mmap failed: %s\n", strerror(errno));
+        close(shm_fd);
+        free(key_base);
+        exit(EXIT_FAILURE);
+    }
+
+    priskv_ptr = priskv_new_kv(key_base, shm_base, max_keys, max_key_length,
+                              value_block_size, value_blocks);
+    if (!priskv_ptr) {
+        fprintf(stderr, "Failed to create priskv instance\n");
+        shm_destroy();
+        exit(EXIT_FAILURE);
+    }
+}
+
+char* shm_get_priskv() {
+    return priskv_ptr;
 }
 
 void shm_destroy() {
@@ -366,6 +426,19 @@ void shm_destroy() {
     if (priskv_ptr) {
         priskv_destroy_kv(priskv_ptr);
         priskv_ptr = NULL;
+    }
+    if (key_base) {
+        free(key_base);
+        key_base = NULL;
+    }
+    if (shm_base) {
+        munmap(shm_base, shm_size);
+        shm_base = NULL;
+    }
+    if (shm_fd != -1) {
+        close(shm_fd);
+        shm_unlink(shm_name());
+        shm_fd = -1;
     }
 }
 
@@ -418,8 +491,7 @@ int shm_set_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, uint
 
     hash_map_insert(context->shm_allocate_value_map, (hash_map_entry_t*)value);
     result->handle = value;
-    result->value_off = priskv_pointer_to_value(priskv_ptr, value_ptr);
-    result->ipc_handle = get_ipc_handle();
+    result->value = value_ptr;
     return 0;
 }
 
@@ -464,9 +536,8 @@ int shm_get_key(cuda_ipc_session_t* session, uint8_t *key, uint16_t keylen, shm_
 
     hash_map_insert(context->shm_pinned_value_map, (hash_map_entry_t*)value);
     result->handle = value;
-    result->value_off = priskv_pointer_to_value(priskv_ptr, value_ptr);
+    result->value = value_ptr;
     result->valuelen = valuelen;
-    result->ipc_handle = get_ipc_handle();
     return 0;
 }
 

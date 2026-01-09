@@ -51,8 +51,6 @@ void priskv_destroy_kv(void *kv);
 
 int priskv_recover(void *kv);
 
-uint64_t priskv_pointer_to_value(priskv_kv *kv, uint8_t *val);
-
 void *priskv_get_value_base(void *kv);
 
 uint64_t priskv_get_value_blocks(void *kv);
